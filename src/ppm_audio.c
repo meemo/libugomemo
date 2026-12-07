@@ -74,9 +74,10 @@ i16 *ppm_decode_track_alloc(ppm_ctx *ctx, int track, u32 *out_sample_count) {
     }
 
     if (track_size == 0) return NULL;
+    if ((size_t)track_offset + track_size > ctx->file->size) return NULL;
 
     // Allocate generously (2 samples per byte * 2 bytes per sample)
-    i16 *buffer = (i16 *)calloc(track_size * 2, sizeof(i16));
+    i16 *buffer = (i16 *)calloc((size_t)track_size * 2, sizeof(i16));
     if (!buffer) return NULL;
 
     int output_bytes = 0;

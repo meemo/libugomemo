@@ -14,13 +14,25 @@ typedef  int32_t      i32;
 typedef uint64_t      u64;
 typedef unsigned int uint;
 
-typedef struct __attribute__((packed)) {  // Packing is required
+// Struct packing, spelled per compiler
+#if defined(_MSC_VER)
+#define UGOMEMO_PACK_BEGIN __pragma(pack(push, 1))
+#define UGOMEMO_PACK_END   __pragma(pack(pop))
+#define UGOMEMO_PACKED
+#else
+#define UGOMEMO_PACK_BEGIN
+#define UGOMEMO_PACK_END
+#define UGOMEMO_PACKED __attribute__((packed))
+#endif
+
+UGOMEMO_PACK_BEGIN
+typedef struct UGOMEMO_PACKED {  // Packing is required
     u8 red;
     u8 green;
     u8 blue;
 } rgb24_pixel;
 
-typedef struct __attribute__((packed)) {  // Packing is required
+typedef struct UGOMEMO_PACKED {  // Packing is required
     /* BMP header */
     u16 magic; // 42 4D (watch out for endianness)
     u32 file_size;
@@ -40,6 +52,7 @@ typedef struct __attribute__((packed)) {  // Packing is required
     u32 num_colors; // 0
     u32 num_important_colors; // 0
 } bmp_header;
+UGOMEMO_PACK_END
 
 typedef struct {
     /* RIFF chunk */

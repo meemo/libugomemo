@@ -6,8 +6,12 @@
 
 #include <ugomemo/adpcm.h>
 
-uint kwz_decode_track(u8 *file_buffer, i16 *audio_buffer, u32 len, u32 offset, int initial_step_index) {
-    i16 step_index = initial_step_index;
+// Decodes at most max_samples samples (a byte yields 2 to 4 samples, so a
+// buffer of len * 4 samples always fits a whole track).
+static uint kwz_decode_track_capped(u8 *file_buffer, i16 *audio_buffer, size_t max_samples,
+                                    u32 len, u32 offset, int initial_step_index) {
+    // Caller-supplied, used as a table index before the first clamp below
+    i16 step_index = UGO_CLAMP(initial_step_index, KWZ_STEP_INDEX_MIN, KWZ_STEP_INDEX_MAX);
     i16 predictor = KWZ_INITIAL_PREDICTOR;
     i16 step, diff;
 
@@ -23,6 +27,8 @@ uint kwz_decode_track(u8 *file_buffer, i16 *audio_buffer, u32 len, u32 offset, i
         bit_pos = 0;
 
         while (bit_pos < 8) {
+            if (output_pos >= max_samples) return output_pos;
+
             if (step_index < KWZ_VARIABLE_THRESHOLD || bit_pos > 4) {
                 sample = byte & 0x3;
 
@@ -65,6 +71,12 @@ uint kwz_decode_track(u8 *file_buffer, i16 *audio_buffer, u32 len, u32 offset, i
     return output_pos;
 }
 
+// audio_buffer must hold at least KWZ_AUDIO_BUFFER_SIZE bytes; decoding stops there.
+uint kwz_decode_track(u8 *file_buffer, i16 *audio_buffer, u32 len, u32 offset, int initial_step_index) {
+    return kwz_decode_track_capped(file_buffer, audio_buffer, KWZ_AUDIO_BUFFER_SIZE / sizeof(i16),
+                                   len, offset, initial_step_index);
+}
+
 static inline uint least_rms(double *step_index_rms) {
     uint result = 0;
     double least_rms_value = DBL_MAX;
@@ -90,16 +102,24 @@ static inline double track_rms(i16 *audio_buffer, u32 buffer_size) {
 }
 
 uint find_optimal_step_index_raw(u8 *data, u32 track_len, uint offset, uint *index, double *rms) {
-    uint output_size;
+    uint output_size = 0;
     i16 *audio_buffer = (i16 *) calloc(KWZ_AUDIO_BUFFER_SIZE / sizeof(i16), sizeof(i16));
     double *step_index_rms = (double *) calloc(41, sizeof(double));
+
+    if (audio_buffer == NULL || step_index_rms == NULL) {
+        free(audio_buffer);
+        free(step_index_rms);
+        *index = 0;
+        *rms = 0.0;
+        return 0;
+    }
 
     for (int step_index = 0; step_index < 41; step_index++) {
         output_size = kwz_decode_track(data, audio_buffer, track_len, offset, step_index);
         step_index_rms[step_index] = track_rms(audio_buffer, output_size);
 
-        // Reset buffer
-        memset(audio_buffer, 0x0, KWZ_AUDIO_BUFFER_SIZE);
+        // Reset only what was written
+        memset(audio_buffer, 0x0, (size_t)output_size * sizeof(i16));
     }
 
     *index = least_rms(step_index_rms);
@@ -139,7 +159,7 @@ int kwz_get_track(kwz_ctx *ctx, uint offset, u32 track_length, u32 initial_step_
 static int kwz_get_audio_digest(kwz_ctx *ctx, uint track_idx, u8 *hash) {
     int res = UGOMEMO_OK;
     kwz_sound *sound = ctx->sound;
-    uint offset = ctx->meta->ksn_offset + KSN_HEADER_SIZE + 8;
+    uint offset = ctx->meta->ksn_offset + KSN_HEADER_SIZE;
     u32 initial_step_index = 40;
 
     switch (track_idx) {
@@ -195,12 +215,18 @@ void kwz_compute_track_digest(kwz_ctx *ctx, uint track_idx, u32 size, kwz_track_
     out->has_data = true;
 
     // Calculate optimal step index
-    offset = ctx->meta->ksn_offset + KSN_HEADER_SIZE + 8;
+    offset = ctx->meta->ksn_offset + KSN_HEADER_SIZE;
     switch (track_idx) {
         case 1: offset += ctx->sound->bgm_size; break;
         case 2: offset += ctx->sound->bgm_size + ctx->sound->se1_size; break;
         case 3: offset += ctx->sound->bgm_size + ctx->sound->se1_size + ctx->sound->se2_size; break;
         case 4: offset += ctx->sound->bgm_size + ctx->sound->se1_size + ctx->sound->se2_size + ctx->sound->se3_size; break;
+    }
+
+    // The offset is derived from header fields, so check it before decoding
+    if ((size_t)offset + size > ctx->file->size) {
+        out->has_data = false;
+        return;
     }
 
     out->samples = find_optimal_step_index(ctx, offset, size, &out->best_step_index, &out->best_step_index_rms);
@@ -218,18 +244,27 @@ void kwz_compute_track_digest(kwz_ctx *ctx, uint track_idx, u32 size, kwz_track_
 i16 *kwz_decode_track_alloc(kwz_ctx *ctx, int track, int step_index, u32 *out_sample_count) {
     if (!ctx || !ctx->sound || !ctx->file) return NULL;
 
+    if (!ctx->meta || !ctx->ksn_parsed) return NULL;
+
     u32 track_size = kwz_get_track_size(ctx, track);
     if (track_size == 0) return NULL;
 
-    // Calculate track offset
-    u32 offset = ctx->meta->ksn_offset + KSN_HEADER_SIZE + 8;
+    // Track data offsets as recorded by the KSN parser. Track data starts right
+    // after the 36-byte KSN header (8 section header + speed + 5 sizes + CRC32).
     kwz_sound *s = ctx->sound;
+    size_t track_offset;
     switch (track) {
-        case 1: offset += s->bgm_size; break;
-        case 2: offset += s->bgm_size + s->se1_size; break;
-        case 3: offset += s->bgm_size + s->se1_size + s->se2_size; break;
-        case 4: offset += s->bgm_size + s->se1_size + s->se2_size + s->se3_size; break;
+        case 0: track_offset = s->bgm_offset; break;
+        case 1: track_offset = s->se1_offset; break;
+        case 2: track_offset = s->se2_offset; break;
+        case 3: track_offset = s->se3_offset; break;
+        case 4: track_offset = s->se4_offset; break;
+        default: return NULL;
     }
+
+    // Must be checked before anything reads the track
+    if (track_offset > UINT32_MAX || track_offset + track_size > ctx->file->size) return NULL;
+    u32 offset = (u32)track_offset;
 
     // Auto brute-force optimal step index if requested
     if (step_index < 0) {
@@ -239,12 +274,14 @@ i16 *kwz_decode_track_alloc(kwz_ctx *ctx, int track, int step_index, u32 *out_sa
         step_index = best_si;
     }
 
-    if ((size_t)offset + track_size > ctx->file->size) return NULL;
-
-    i16 *buffer = (i16 *)calloc(KWZ_AUDIO_BUFFER_SIZE / sizeof(i16), sizeof(i16));
+    // Up to 4 samples per byte; sized from the track so long tracks neither
+    // overflow nor get truncated.
+    size_t max_samples = (size_t)track_size * 4;
+    i16 *buffer = (i16 *)calloc(max_samples, sizeof(i16));
     if (!buffer) return NULL;
 
-    uint samples = kwz_decode_track(ctx->file->data, buffer, track_size, offset, step_index);
+    uint samples = kwz_decode_track_capped(ctx->file->data, buffer, max_samples,
+                                           track_size, offset, step_index);
     if (out_sample_count) *out_sample_count = samples;
 
     return buffer;

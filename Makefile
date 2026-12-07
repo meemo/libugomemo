@@ -27,22 +27,29 @@ MAKEFLAGS += -j$(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || ech
 
 CFLAGS_RELEASE = -O3 -march=native -flto
 CFLAGS_DEBUG = -O0 -ggdb3
-CFLAGS_SHARED = -O3 -march=native -fPIC
+# No -march=native here: the shared library gets bundled into Python packages
+# and copied between machines, where native-tuned code can hit illegal instructions.
+CFLAGS_SHARED = -O3 -fPIC
 
 HOMEBREW_PREFIX = /opt/homebrew
 HOMEBREW_EXISTS := $(shell test -d $(HOMEBREW_PREFIX) && echo "yes" || echo "no")
 
 ifeq ($(HOMEBREW_EXISTS),yes)
-    LDFLAGS += -L$(HOMEBREW_PREFIX)/opt/openssl@3/lib
     LDFLAGS += -L$(HOMEBREW_PREFIX)/opt/zlib/lib
-    LDFLAGS += -L$(HOMEBREW_PREFIX)/opt/gmp/lib
-
-    CFLAGS_COMMON += -I$(HOMEBREW_PREFIX)/opt/openssl@3/include
     CFLAGS_COMMON += -I$(HOMEBREW_PREFIX)/opt/zlib/include
-    CFLAGS_COMMON += -I$(HOMEBREW_PREFIX)/opt/gmp/include
 endif
 
-LIBS = -lz -lgmp -lcrypto
+# zlib is the only dependency. Build with NO_ZLIB=1 to drop it too: gzip input
+# is then rejected and has to be decompressed by the caller.
+ifeq ($(NO_ZLIB),1)
+    CFLAGS_COMMON += -DUGOMEMO_NO_ZLIB
+    LIBS =
+else
+    LIBS = -lz
+endif
+
+TEST_DIR = $(BUILD_DIR)/test
+TEST_CFLAGS = -DUGOMEMO_QUIET -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 
 release: $(RELEASE_DIR)/$(STATIC_TARGET)
 
@@ -83,7 +90,17 @@ $(DEBUG_DIR):
 $(SHARED_DIR):
 	mkdir -p $(SHARED_DIR)
 
+# Unit tests, built with AddressSanitizer + UBSan
+$(TEST_DIR)/test_ugomemo: tests/test_ugomemo.c $(SRCS) $(wildcard include/*.h include/ugomemo/*.h) | $(TEST_DIR)
+	$(CC) $(CFLAGS_COMMON) $(TEST_CFLAGS) $(LDFLAGS) -o $@ tests/test_ugomemo.c $(SRCS) $(LIBS)
+
+$(TEST_DIR):
+	mkdir -p $(TEST_DIR)
+
+test: $(TEST_DIR)/test_ugomemo
+	$(TEST_DIR)/test_ugomemo
+
 clean:
 	rm -rf $(BUILD_DIR)
 
-.PHONY: all clean release debug shared
+.PHONY: all clean release debug shared test

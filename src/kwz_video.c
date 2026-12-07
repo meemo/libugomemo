@@ -14,6 +14,13 @@ static const u16 KWZ_LINE_INDEX_SHIFTED[32] = {
     0x0024, 0x001C, 0x099C, 0x0334, 0x1338, 0x0668, 0x166C, 0x1004,
 };
 
+// Line indices are read as 13-bit values (0..8191) but the tables only have
+// 6561 (3^8) entries. Map anything out of range to line 0 (blank).
+#define KWZ_LINE_COUNT 6561
+static inline u16 kwz_line_idx(u32 idx) {
+    return idx < KWZ_LINE_COUNT ? (u16)idx : 0;
+}
+
 // Bitpacked reader state
 typedef struct {
     u8 *data;
@@ -86,7 +93,7 @@ static void kwz_decompress_layer_v2(
                 break;
             }
             case 1: {
-                line_idx_a = kwz_read_bits(&reader, 13);
+                line_idx_a = kwz_line_idx(kwz_read_bits(&reader, 13));
                 line_a = KWZ_LINE_TABLE[line_idx_a];
                 for (int row = 0; row < 8; row++)
                     memcpy(&layer[(y + row) * KWZ_FRAME_WIDTH + x], line_a, 8);
@@ -105,7 +112,7 @@ static void kwz_decompress_layer_v2(
                 break;
             }
             case 3: {
-                line_idx_a = kwz_read_bits(&reader, 13);
+                line_idx_a = kwz_line_idx(kwz_read_bits(&reader, 13));
                 line_a = KWZ_LINE_TABLE[line_idx_a];
                 line_b = KWZ_LINE_TABLE_SHIFTED[line_idx_a];
                 for (int row = 0; row < 8; row++) {
@@ -121,7 +128,7 @@ static void kwz_decompress_layer_v2(
                     if (flags & (1 << row))
                         li = KWZ_COMMON_LINE_INDEX[kwz_read_bits(&reader, 5)];
                     else
-                        li = kwz_read_bits(&reader, 13);
+                        li = kwz_line_idx(kwz_read_bits(&reader, 13));
                     memcpy(&layer[(y + row) * KWZ_FRAME_WIDTH + x], KWZ_LINE_TABLE[li], 8);
                 }
                 break;
@@ -151,8 +158,8 @@ static void kwz_decompress_layer_v2(
                     line_idx_b = KWZ_COMMON_LINE_INDEX[kwz_read_bits(&reader, 5)];
                     pattern = (pattern + 1) % 4;
                 } else {
-                    line_idx_a = kwz_read_bits(&reader, 13);
-                    line_idx_b = kwz_read_bits(&reader, 13);
+                    line_idx_a = kwz_line_idx(kwz_read_bits(&reader, 13));
+                    line_idx_b = kwz_line_idx(kwz_read_bits(&reader, 13));
                 }
 
                 line_a = KWZ_LINE_TABLE[line_idx_a];
@@ -221,6 +228,7 @@ int kwz_decode_frame(kwz_ctx *ctx, uint frame_index, rgb24_pixel *output,
     u32 flags;
 
     if (frame_index >= ctx->meta->frame_count) return UGOMEMO_INPUT_ERROR;
+    if (ctx->video == NULL || ctx->video->kmi == NULL) return UGOMEMO_INPUT_ERROR;
 
     e = &ctx->video->kmi[frame_index];
     flags = e->flags;
@@ -236,6 +244,8 @@ int kwz_decode_frame(kwz_ctx *ctx, uint frame_index, rgb24_pixel *output,
         layer_offset += ctx->video->kmi[i].layer_c_size;
     }
 
+    if (ctx->kmc_data == NULL) return UGOMEMO_INPUT_ERROR;
+    if (ctx->meta->kmc_size < 4) return UGOMEMO_INPUT_ERROR;
     u32 kmc_data_size = ctx->meta->kmc_size - 4;  // subtract CRC32
     size_t frame_total = (size_t)e->layer_a_size + e->layer_b_size + e->layer_c_size;
     if (layer_offset + frame_total > kmc_data_size)

@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (static, shared)
+        run: make release shared
+      - name: Tests (ASan + UBSan)
+        run: make test
+      - name: Tests without zlib
+        run: make -B NO_ZLIB=1 test

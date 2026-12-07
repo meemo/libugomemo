@@ -8,11 +8,15 @@ void ugomemo_error_add(ugomemo_error_list *list, ugomemo_severity severity, cons
     if (err == NULL) return;
 
     err->severity = severity;
-    err->message = strdup(message);
+    // Not strdup(): it is POSIX, not C99, so under -std=c99 it is implicitly
+    // declared as returning int and the pointer gets truncated on 64-bit.
+    size_t len = strlen(message) + 1;
+    err->message = (char *) malloc(len);
     if (err->message == NULL) {
         free(err);
         return;
     }
+    memcpy(err->message, message, len);
     err->next = NULL;
 
     if (list->tail != NULL) {

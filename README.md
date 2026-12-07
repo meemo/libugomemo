@@ -24,9 +24,17 @@ make debug     # debug static    -> build/debug/libugomemo.a
 
 ## Dependencies
 
-- OpenSSL (libcrypto): SHA-256, SHA-1 hashing and DER key loading
-- GNU Multiple Precision (libgmp): RSA operations
-- zlib: gzip decompression and CRC32 hashing
+- zlib: gzip decompression of input files. Optional: `make NO_ZLIB=1` builds without it, and
+  gzip-compressed input then has to be decompressed by the caller.
+
+SHA-1, SHA-256, CRC32 and the RSA signature math are built in, so OpenSSL and GMP are no longer
+needed (they were up to 0.0.2).
+
+## Testing
+
+```sh
+make test      # unit tests under AddressSanitizer + UBSan, synthetic inputs only
+```
 
 ## Usage
 
@@ -50,7 +58,7 @@ u32 sample_count;
 i16 *audio = kwz_decode_track_alloc(kwz, 0, -1, &sample_count);
 free(audio);
 
-kwz_cleanup(kwz);
+kwz_close(kwz);
 ```
 
 PPM files work the same way:
@@ -75,3 +83,13 @@ lib = ctypes.CDLL("path/to/libugomemo.dylib")
 ```
 
 The convenience API (`kwz_open`, `kwz_get_*`, `kwz_decode_frame_alloc`, etc.) is designed for FFI use -- all functions take and return simple types or opaque pointers.
+
+For FFI callers:
+
+- `kwz_open_mem(data, size)` / `ppm_open_mem(data, size)` parse a buffer instead of a path (the
+  buffer is copied).
+- Free anything returned by a `*_alloc` function with `ugomemo_free()`, and contexts with
+  `kwz_close()` / `ppm_close()`.
+- `ugomemo_version()` returns the library version string.
+- Define `UGOMEMO_QUIET` at build time to stop the library writing diagnostics to stderr.
+- A context is not thread safe; use one per thread.

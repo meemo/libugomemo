@@ -1,7 +1,7 @@
 #ifndef UGOMEMO_H_
 #define UGOMEMO_H_
 
-#define UGOMEMO_VERSION "0.0.1"
+#define UGOMEMO_VERSION "0.0.3"
 
 #include <ugomemo/macros.h>
 #include <ugomemo/errors.h>

@@ -109,8 +109,9 @@ int kwz_decode_filename(u8 *data, char **name) {
         *name = (char *) calloc(PPM_FILENAME_STR_LENGTH + 1, sizeof(char));
         int res = ppm_format_filename(*name, data, 0, NULL);
         if (res != UGOMEMO_OK) {
-            ERROR("FATAL: unhandled PPM filename decoding error\n");
-            exit(UGOMEMO_INTERNAL_ERROR);
+            // Unreachable: is_valid_ppm_filename() already checked the characters.
+            // Never exit() from library code, it would take the host process down.
+            return 2;
         }
         return 1;
     }
@@ -127,7 +128,7 @@ int kwz_decode_filename(u8 *data, char **name) {
 
 int kwz_process_ksn(kwz_ctx *ctx, u32 section_size) {
     int res = UGOMEMO_OK;
-    u8 *temp, *data = ctx->file->data;
+    u8 *temp;
     kwz_sound *sound = ctx->sound;
     kwz_meta *meta = ctx->meta;
     u32 crc32, calculated_crc32;
@@ -135,6 +136,13 @@ int kwz_process_ksn(kwz_ctx *ctx, u32 section_size) {
 
     meta->ksn_offset = file_get_offset(ctx->file) - 8;
     meta->ksn_size = section_size;
+
+    // Must at least hold speed + 5 track sizes + CRC32, otherwise the CRC
+    // length below underflows.
+    if (section_size < KSN_HEADER_SIZE - 8) {
+        CTX_ERROR(ctx, "KSN section too small");
+        return UGOMEMO_INPUT_ERROR;
+    }
 
     READ_OR_ERR(file_read_le32, ctx->file, &sound->recorded_speed);
     if (sound->recorded_speed > 10) CTX_WARNING(ctx, "KSN recorded speed too high");
@@ -177,10 +185,11 @@ int kwz_process_ksn(kwz_ctx *ctx, u32 section_size) {
         meta->ksn_extra_bytes_len = extra_bytes;
     }
 
-    calculated_crc32 = get_crc32(
-        data + meta->ksn_offset + KSN_HEADER_SIZE,
-        section_size - KSN_HEADER_SIZE + 8
-    );
+    if (file_crc32(ctx->file, meta->ksn_offset + KSN_HEADER_SIZE,
+                   section_size - KSN_HEADER_SIZE + 8, &calculated_crc32) != UGOMEMO_OK) {
+        CTX_ERROR(ctx, "KSN section CRC32 out of bounds");
+        return UGOMEMO_INPUT_ERROR;
+    }
     meta->ksn_crc32_calculated = calculated_crc32;
 
     if (crc32 != calculated_crc32) {
@@ -260,6 +269,8 @@ int kwz_process_kmc(kwz_ctx *ctx, u32 section_size) {
     return res;
 }
 
+void kwz_cleanup_kmi(kwz_ctx *ctx, u32 frame_count);
+
 // Expects file object to be set up appropriately
 static inline int kwz_decode_kmi(kwz_ctx *ctx) {
     int res = UGOMEMO_OK;
@@ -277,6 +288,9 @@ static inline int kwz_decode_kmi(kwz_ctx *ctx) {
         return UGOMEMO_MEMORY_ERROR;
     }
     ctx->video = v;
+
+    // A file may (maliciously) carry more than one KMI section
+    kwz_cleanup_kmi(ctx, ctx->meta->frame_count);
 
     v->kmi = (kwz_kmi_entry *) calloc(ctx->meta->frame_count + 1, sizeof(kwz_kmi_entry));
     if (v->kmi == NULL) {
@@ -441,11 +455,11 @@ int kwz_process_kfh(kwz_ctx *ctx, u32 section_size) {
     kwz_decode_fsid(temp, &meta->current_fsid, &meta->current_fsid_ppm, true);
 
     READ_OR_ERR(file_read_buf, ctx->file, &temp, FLIPNOTE_USERNAME_LENGTH);
-    meta->root_username = utf16le_to_ascii(temp, 11);
+    meta->root_username = utf16le_to_ascii(temp, FLIPNOTE_USERNAME_LENGTH);
     READ_OR_ERR(file_read_buf, ctx->file, &temp, FLIPNOTE_USERNAME_LENGTH);
-    meta->parent_username = utf16le_to_ascii(temp, 11);
+    meta->parent_username = utf16le_to_ascii(temp, FLIPNOTE_USERNAME_LENGTH);
     READ_OR_ERR(file_read_buf, ctx->file, &temp, FLIPNOTE_USERNAME_LENGTH);
-    meta->current_username = utf16le_to_ascii(temp, 11);
+    meta->current_username = utf16le_to_ascii(temp, FLIPNOTE_USERNAME_LENGTH);
 
     READ_OR_ERR(file_read_buf, ctx->file, &temp, KWZ_FILENAME_LENGTH);
     res = kwz_decode_filename(temp, &meta->root_filename);
@@ -511,8 +525,12 @@ int kwz_verify_file(kwz_ctx *ctx, const ugomemo_rsa_key *key) {
         key = &builtin;
     }
 
+    if (key->signature_size != KWZ_SIGNATURE_SIZE || ctx->file->size < KWZ_SIGNATURE_SIZE)
+        return UGOMEMO_INPUT_ERROR;
+
     rsa_decrypt(key, ctx->file->data + ctx->file->size - KWZ_SIGNATURE_SIZE, decrypted);
 
+    free(ctx->decrypted_signature);  // verifying twice must not leak
     ctx->decrypted_signature = (u8 *) calloc(KWZ_SIGNATURE_SIZE, sizeof(u8));
     if (ctx->decrypted_signature == NULL) return UGOMEMO_MEMORY_ERROR;
     memcpy(ctx->decrypted_signature, decrypted, KWZ_SIGNATURE_SIZE);
@@ -628,7 +646,7 @@ int kwz_process(kwz_ctx *ctx) {
                 break;
             default:
                 ERROR("Failed to find next section! Bad section sizes?\n");
-                ERROR("DEBUG: magic: 0x%02X%02X%02X%02X section_size=%u, offset=%lu, file_size=%lu\n",
+                ERROR("DEBUG: magic: 0x%02X%02X%02X%02X section_size=%u, offset=%zu, file_size=%zu\n",
                 section_magic[0], section_magic[1], section_magic[2], section_magic[3],
                 section_size, file_get_offset(ctx->file), ctx->file->size);
                 processed = false;
@@ -705,13 +723,9 @@ void kwz_cleanup(kwz_ctx *ctx) {
 
 // Convenience API for FFI
 
-kwz_ctx *kwz_open(const char *path) {
-    ugomemo_file *input = NULL;
-    int res = file_init(&input, (char *)path, false);
-    if (res != UGOMEMO_OK) return NULL;
-
-    res = file_read(input);
-    if (res != UGOMEMO_OK) { file_free(&input); return NULL; }
+// Takes ownership of input (freed on failure)
+static kwz_ctx *kwz_open_file(ugomemo_file *input) {
+    int res;
 
     kwz_ctx *ctx = (kwz_ctx *) calloc(1, sizeof(kwz_ctx));
     if (!ctx) { file_free(&input); return NULL; }
@@ -727,6 +741,31 @@ kwz_ctx *kwz_open(const char *path) {
     kwz_verify_file(ctx, NULL);
 
     return ctx;
+}
+
+kwz_ctx *kwz_open(const char *path) {
+    ugomemo_file *input = NULL;
+    if (path == NULL) return NULL;
+    int res = file_init(&input, (char *)path, false);
+    if (res != UGOMEMO_OK) return NULL;
+
+    res = file_read(input);
+    if (res != UGOMEMO_OK) { file_free(&input); return NULL; }
+
+    return kwz_open_file(input);
+}
+
+kwz_ctx *kwz_open_mem(const u8 *data, size_t size) {
+    ugomemo_file *input = NULL;
+    if (file_init_mem(&input, data, size) != UGOMEMO_OK) return NULL;
+    return kwz_open_file(input);
+}
+
+void kwz_close(kwz_ctx *ctx) {
+    if (!ctx) return;
+    ugomemo_file *f = ctx->file;
+    kwz_cleanup(ctx);
+    if (f) file_free(&f);
 }
 
 u16 kwz_get_frame_count(const kwz_ctx *ctx) {

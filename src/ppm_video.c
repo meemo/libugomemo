@@ -141,11 +141,17 @@ int ppm_decode_frame(ppm_ctx *ctx, uint frame_index, rgb24_pixel *output,
     // then frame data
     anim_data_start = 0x06A0 + 8 + UGO_ROUND_UP_MULT_4(ctx->meta->frame_offset_table_size);
 
-    // Read frame offset from table (u32 LE values)
+    // Read frame offset from table (u32 LE values). The table size comes from
+    // the file and is not tied to the frame count, so check the entry exists.
+    if (frame_offset_table == NULL ||
+        ((size_t)frame_index + 1) * 4 > ctx->meta->frame_offset_table_size)
+        return UGOMEMO_INPUT_ERROR;
     frame_offset = read_le32(frame_offset_table, frame_index * 4);
     pos = anim_data_start + frame_offset;
 
-    if (pos >= ctx->file->size) return UGOMEMO_INPUT_ERROR;
+    // Frame header: 1 flag byte + up to 2 translation bytes + 2 * 48 line-encoding bytes
+    if (pos >= ctx->file->size || ctx->file->size - pos < 1 + 2 + 96)
+        return UGOMEMO_INPUT_ERROR;
 
     // Read frame header
     header = data[pos++];

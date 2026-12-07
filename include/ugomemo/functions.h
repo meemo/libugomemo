@@ -14,6 +14,7 @@ u32 read_be32(u8 *buf, size_t pos);
 int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_len);
 int file_init(ugomemo_file **file, char *path, bool writable);
 int file_read(ugomemo_file *file);
+int file_init_mem(ugomemo_file **file, const u8 *data, size_t size);
 int file_read_le8(ugomemo_file *f, u8 *res);
 int file_read_le16(ugomemo_file *f, u16 *res);
 int file_read_le32(ugomemo_file *f, u32 *res);
@@ -28,11 +29,16 @@ int file_sha1(ugomemo_file *f, size_t offset, size_t size, u8 *digest);
 int file_crc32(ugomemo_file *f, size_t offset, size_t size, u32 *out);
 int file_write(ugomemo_file *f, u8 *data, size_t size);
 void file_free(ugomemo_file **file);
+// Frees a buffer returned by any *_alloc function. FFI callers should use this
+// instead of locating the C runtime's free() themselves.
+void ugomemo_free(void *ptr);
+// Library version string, e.g. "0.0.3". Lets FFI callers check what they loaded.
+const char *ugomemo_version(void);
 
 // crypto.c
 void sha256_hash(u8 *data, size_t data_len, u8 *digest);
-void sha1_hash(u8 *data, u32 data_len, u8 *digest);
-u32 get_crc32(u8 *buffer, uint length);
+void sha1_hash(u8 *data, size_t data_len, u8 *digest);
+u32 get_crc32(u8 *buffer, size_t length);
 int rsa_decrypt(const ugomemo_rsa_key *key, const u8 *sig_data, u8 *decrypted_out);
 int rsa_encrypt(const ugomemo_rsa_key *key, const u8 *plaintext, u8 *signature_out);
 int rsa_verify_signature(const ugomemo_rsa_key *key, const u8 *hash, const u8 *decrypted_signature);
@@ -60,6 +66,10 @@ void kwz_cleanup(kwz_ctx *ctx);
 
 // kwz.c - convenience API (FFI-friendly)
 kwz_ctx *kwz_open(const char *path);
+// Same, from a memory buffer (copied; the caller keeps ownership of data).
+kwz_ctx *kwz_open_mem(const u8 *data, size_t size);
+// Counterpart of kwz_open(): kwz_cleanup() alone does not free the file buffer.
+void kwz_close(kwz_ctx *ctx);
 u16  kwz_get_frame_count(const kwz_ctx *ctx);
 u8   kwz_get_frame_speed(const kwz_ctx *ctx);
 u64  kwz_get_creation_timestamp(const kwz_ctx *ctx);
@@ -137,6 +147,8 @@ void ppm_cleanup(ppm_ctx **ctx);
 
 // ppm.c - convenience API (FFI-friendly)
 ppm_ctx *ppm_open(const char *path);
+// Same, from a memory buffer (copied; the caller keeps ownership of data).
+ppm_ctx *ppm_open_mem(const u8 *data, size_t size);
 void ppm_close(ppm_ctx *ctx);
 u16  ppm_get_frame_count(const ppm_ctx *ctx);
 u8   ppm_get_frame_speed(const ppm_ctx *ctx);

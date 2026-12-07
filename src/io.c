@@ -4,9 +4,14 @@
 
 #include <ugomemo.h>
 
+#ifndef UGOMEMO_NO_ZLIB
 #include <zlib.h>
+#endif
 
 // Home of the file data interaction abstraction
+
+// Upper bound for gzip-decompressed input. Real files top out around 5MiB.
+#define UGOMEMO_MAX_DECOMPRESSED_SIZE (256 * 1024 * 1024)
 
 inline u8 read_le8(u8 *buf, size_t pos) {
     return buf[pos];
@@ -26,6 +31,14 @@ inline u32 read_be32(u8 *buf, size_t pos) {
            ((u32)buf[pos + 2] << 8) | ((u32)buf[pos + 3]);
 }
 
+#ifdef UGOMEMO_NO_ZLIB
+// Built without zlib: gzip-compressed input has to be decompressed by the caller.
+int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_len) {
+    (void)input; (void)input_len; (void)output_len;
+    if (output) *output = NULL;
+    return UGOMEMO_INPUT_ERROR;
+}
+#else
 int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_len) {
     int ret;
 
@@ -34,7 +47,7 @@ int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_l
     }
 
     // Initialize with a reasonable buffer size
-    size_t initial_size = input_len * 5;
+    size_t initial_size = input_len < UGOMEMO_MAX_DECOMPRESSED_SIZE / 5 ? input_len * 5 : UGOMEMO_MAX_DECOMPRESSED_SIZE;
     *output = calloc(1, initial_size);
     if (!*output) {
         return Z_MEM_ERROR;
@@ -70,8 +83,16 @@ int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_l
         }
 
         if (strm.avail_out == 0) {
-            // Buffer too small, realloc with double size
+            // Buffer too small, realloc with double size (bounded: gzip bombs)
+            if (initial_size >= UGOMEMO_MAX_DECOMPRESSED_SIZE) {
+                inflateEnd(&strm);
+                free(*output);
+                *output = NULL;
+                ERROR("gzip output exceeds %d bytes, refusing\n", UGOMEMO_MAX_DECOMPRESSED_SIZE);
+                return UGOMEMO_INPUT_ERROR;
+            }
             size_t new_size = initial_size * 2;
+            if (new_size > UGOMEMO_MAX_DECOMPRESSED_SIZE) new_size = UGOMEMO_MAX_DECOMPRESSED_SIZE;
             uint8_t *new_buf = realloc(*output, new_size);
             if (!new_buf) {
                 inflateEnd(&strm);
@@ -91,6 +112,7 @@ int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_l
     inflateEnd(&strm);
     return UGOMEMO_OK;
 }
+#endif
 
 int file_init(ugomemo_file **file, char *path, bool writable) {
     int res = UGOMEMO_OK;
@@ -122,18 +144,56 @@ int file_init(ugomemo_file **file, char *path, bool writable) {
     return res;
 }
 
+// Inflates file->data in place while it looks like gzip, looping because of
+// the double gzip oopsie.
+static int file_inflate(ugomemo_file *file) {
+    int decompress_count = 0;
+
+    file->was_compressed = false;
+    while (file->size >= 2 && file->data[0] == 0x1F && file->data[1] == 0x8B) {
+        if (decompress_count >= 10) {
+            ERROR("Failed to decompress file after 10 inflates\n");
+            return UGOMEMO_INPUT_ERROR;
+        }
+
+        u8 *compressed_file_data = file->data;
+        file->compressed_size = file->size;
+        file->data = NULL;
+        int res = decompress_buffer(
+            compressed_file_data, file->compressed_size,
+            &file->data, &file->size
+        );
+        free(compressed_file_data);
+        if (res != 0 || file->data == NULL) {
+            ERROR("Failed to decompress file. res=%d\n", res);
+            free(file->data);
+            file->data = NULL;
+            file->size = 0;
+            return res != 0 ? res : UGOMEMO_INPUT_ERROR;
+        }
+        file->was_compressed = true;
+        decompress_count++;
+    }
+
+    return UGOMEMO_OK;
+}
+
 int file_read(ugomemo_file *file) {
-    int res = UGOMEMO_OK, decompress_count = 0;
+    long end;
 
     // Get file size
-    fseek(file->file, 0L, SEEK_END);
-    file->size = ftell(file->file);
+    if (fseek(file->file, 0L, SEEK_END) != 0 || (end = ftell(file->file)) < 0) {
+        ERROR("Failed to determine file size\n");
+        return UGOMEMO_INPUT_ERROR;
+    }
+    file->size = (size_t)end;
     fseek(file->file, 0L, SEEK_SET);
     if (file->size == 0) {
         ERROR("File is 0 bytes\n");
         return UGOMEMO_INPUT_ERROR;
-    } else if (file->size > ((size_t)1 << 47)) {
-        ERROR("File is crazy huge (>16TB), you sure about this boss?\n");
+    } else if (file->size > UGOMEMO_MAX_DECOMPRESSED_SIZE) {
+        ERROR("File is larger than %d bytes, refusing\n", UGOMEMO_MAX_DECOMPRESSED_SIZE);
+        file->size = 0;
         return UGOMEMO_INPUT_ERROR;
     }
 
@@ -141,49 +201,63 @@ int file_read(ugomemo_file *file) {
     file->data = (u8 *) calloc(file->size, sizeof(u8));
     if (file->data == NULL) {
         ERROR("Failed to allocate memory for file\n");
-        return UGOMEMO_INPUT_ERROR;
+        file->size = 0;
+        return UGOMEMO_MEMORY_ERROR;
     }
 
     // Read file data
     size_t bytes_read = fread(file->data, sizeof(u8), file->size, file->file);
-    if (bytes_read != file->size) {
-        ERROR("Failed to read entire file: got %zu of %zu bytes\n", bytes_read, file->size);
-        free(file->data);
-        fclose(file->file);
-        file->file = NULL;
-        return UGOMEMO_INPUT_ERROR;
-    }
     fclose(file->file);
     file->file = NULL;
-
-    // Decompress if needed, looping because of the double gzip oopsie
-    file->was_compressed = false;
-    while (file->data[0] == 0x1F) {
-        if (decompress_count > 10) {
-            ERROR("Failed to decompress file after 10 inflates\n");
-            exit(UGOMEMO_INPUT_ERROR);
-        }
-
-        u8 *compressed_file_data = file->data;
-        file->compressed_size = file->size;
-        int res = decompress_buffer(
-            compressed_file_data, file->compressed_size,
-            &file->data, &file->size
-        );
-        if (res != 0 || file->data == NULL) {
-            ERROR("Failed to decompress file. res=%d\n", res);
-            return res;
-        }
-        free(compressed_file_data);
-        file->was_compressed = true;
-        decompress_count++;
+    if (bytes_read != file->size) {
+        ERROR("Failed to read entire file: got %zu of %zu bytes\n", bytes_read, file->size);
+        // file_free() frees data too, so it must not be left dangling here
+        free(file->data);
+        file->data = NULL;
+        file->size = 0;
+        return UGOMEMO_INPUT_ERROR;
     }
 
-    return res;
+    return file_inflate(file);
+}
+
+// Creates a read-only file object from a copy of a memory buffer (gzip is
+// inflated like file_read() does). Free with file_free().
+int file_init_mem(ugomemo_file **file, const u8 *data, size_t size) {
+    ugomemo_file *f;
+    int res;
+
+    if (file == NULL || data == NULL || size == 0 || size > UGOMEMO_MAX_DECOMPRESSED_SIZE)
+        return UGOMEMO_INPUT_ERROR;
+
+    f = (ugomemo_file *) calloc(1, sizeof(ugomemo_file));
+    if (f == NULL) return UGOMEMO_MEMORY_ERROR;
+
+    f->data = (u8 *) malloc(size);
+    if (f->data == NULL) {
+        free(f);
+        return UGOMEMO_MEMORY_ERROR;
+    }
+    memcpy(f->data, data, size);
+    f->size = size;
+
+    res = file_inflate(f);
+    if (res != UGOMEMO_OK) {
+        file_free(&f);
+        return res;
+    }
+
+    *file = f;
+    return UGOMEMO_OK;
+}
+
+// Overflow-safe "does [offset, offset + size) fit in the file" check
+static inline bool file_fits(const ugomemo_file *f, size_t offset, size_t size) {
+    return offset <= f->size && size <= f->size - offset;
 }
 
 inline int file_read_le8(ugomemo_file *f, u8 *res) {
-    if (f->current_offset + 1 > f->size)
+    if (!file_fits(f, f->current_offset, 1))
         return UGOMEMO_INPUT_ERROR;
 
     *res = f->data[f->current_offset];
@@ -193,7 +267,7 @@ inline int file_read_le8(ugomemo_file *f, u8 *res) {
 }
 
 inline int file_read_le16(ugomemo_file *f, u16 *res) {
-    if (f->current_offset + 2 > f->size)
+    if (!file_fits(f, f->current_offset, 2))
         return UGOMEMO_INPUT_ERROR;
 
     *res = (u16)f->data[f->current_offset] | ((u16)f->data[f->current_offset + 1] << 8);
@@ -203,7 +277,7 @@ inline int file_read_le16(ugomemo_file *f, u16 *res) {
 }
 
 inline int file_read_le32(ugomemo_file *f, u32 *res) {
-    if (f->current_offset + 4 > f->size)
+    if (!file_fits(f, f->current_offset, 4))
         return UGOMEMO_INPUT_ERROR;
 
     *res = ((u32)f->data[f->current_offset + 0] <<  0) | ((u32)f->data[f->current_offset + 1] << 8) |
@@ -215,7 +289,7 @@ inline int file_read_le32(ugomemo_file *f, u32 *res) {
 
 // This may seem like excessive abstraction, but this is mostly for the bounds checking and consistency
 inline int file_read_buf(ugomemo_file *f, u8 **res, size_t size) {
-    if (f->current_offset + size > f->size)
+    if (!file_fits(f, f->current_offset, size))
         return UGOMEMO_INPUT_ERROR;
 
     *res = f->data + f->current_offset;
@@ -226,7 +300,7 @@ inline int file_read_buf(ugomemo_file *f, u8 **res, size_t size) {
 
 // Read from a specific offset not using the stored offset
 inline int file_read_buf_absolute(ugomemo_file *f, u8 **res, size_t offset, size_t size) {
-    if (offset + size > f->size)
+    if (!file_fits(f, offset, size))
         return UGOMEMO_INPUT_ERROR;
 
     *res = f->data + offset;
@@ -236,14 +310,14 @@ inline int file_read_buf_absolute(ugomemo_file *f, u8 **res, size_t offset, size
 
 // Simply checks if that size fits in the remaining buffer
 inline int file_test_size(ugomemo_file *f, size_t size) {
-    if (f->current_offset + size > f->size)
+    if (!file_fits(f, f->current_offset, size))
         return UGOMEMO_INPUT_ERROR;
     else
         return UGOMEMO_OK;
 }
 
 inline int file_increment_offset(ugomemo_file *f, size_t amount) {
-    if (f->current_offset + amount > f->size)
+    if (!file_fits(f, f->current_offset, amount))
         return UGOMEMO_INPUT_ERROR;
 
     f->current_offset += amount;
@@ -265,7 +339,7 @@ inline int file_set_offset(ugomemo_file *f, size_t offset) {
 }
 
 int file_sha256(ugomemo_file *f, size_t offset, size_t size, u8 *digest) {
-    if (offset + size > f->size)
+    if (!file_fits(f, offset, size))
         return UGOMEMO_INPUT_ERROR;
 
     sha256_hash(f->data + offset, size, digest);
@@ -274,7 +348,7 @@ int file_sha256(ugomemo_file *f, size_t offset, size_t size, u8 *digest) {
 }
 
 int file_sha1(ugomemo_file *f, size_t offset, size_t size, u8 *digest) {
-    if (offset + size > f->size)
+    if (!file_fits(f, offset, size))
         return UGOMEMO_INPUT_ERROR;
 
     sha1_hash(f->data + offset, size, digest);
@@ -282,7 +356,7 @@ int file_sha1(ugomemo_file *f, size_t offset, size_t size, u8 *digest) {
 }
 
 int file_crc32(ugomemo_file *f, size_t offset, size_t size, u32 *out) {
-    if (offset + size > f->size)
+    if (!file_fits(f, offset, size))
         return UGOMEMO_INPUT_ERROR;
 
     *out = get_crc32(f->data + offset, size);
@@ -295,10 +369,18 @@ int file_write(ugomemo_file *f, u8 *data, size_t size) {
     if (size == 0) return UGOMEMO_OK;  // Nothing to do
     if (size > ((size_t)1 << 40)) return UGOMEMO_INPUT_ERROR;  // Unreasonable size
 
-    fwrite(data, size, sizeof(u8), f->file);
+    if (f->file == NULL || fwrite(data, 1, size, f->file) != size) return UGOMEMO_INPUT_ERROR;
     f->current_offset += size;
 
     return UGOMEMO_OK;
+}
+
+void ugomemo_free(void *ptr) {
+    free(ptr);
+}
+
+const char *ugomemo_version(void) {
+    return UGOMEMO_VERSION;
 }
 
 void file_free(ugomemo_file **file) {

@@ -144,10 +144,10 @@ static int ppm_read_meta(ppm_ctx *ctx) {
     /// End file header, begin metadata section
     // u16 lock flag
     READ_OR_ERR(file_read_le16, ctx->file, &temp16);
-    if (!(m->lock == 0 || m->lock == 1)) {
-        CTX_WARNING(ctx, "Lock flag is not 0 or 1");
-        res = UGOMEMO_INPUT_ERROR;
-    } else m->lock = temp16;
+    // Was testing m->lock (always 0 here) instead of the value just read, so
+    // this never fired. Kept as a warning only: the flag does not affect parsing.
+    if (!(temp16 == 0 || temp16 == 1)) CTX_WARNING(ctx, "Lock flag is not 0 or 1");
+    m->lock = temp16;
 
     // u16 thumbnail frame index (also starts at 0)
     READ_OR_ERR(file_read_le16, ctx->file, &temp16);
@@ -229,7 +229,7 @@ static int ppm_read_animation_header(ppm_ctx *ctx) {
     m->frame_offset_table_size = temp16;
 
     // Derive the frame data size from animation data size
-    if (m->animation_data_size < m->frame_offset_table_size + PPM_ANIM_HEADER_SIZE) {
+    if (m->animation_data_size < (size_t)m->frame_offset_table_size + PPM_ANIM_HEADER_SIZE) {
         CTX_ERROR(ctx, "Animation data size too small for offset table");
         return UGOMEMO_INPUT_ERROR;
     }
@@ -457,11 +457,15 @@ int ppm_verify_file(ppm_ctx *ctx, const ugomemo_rsa_key *key) {
 
     if (s == NULL || file == NULL) return UGOMEMO_INPUT_ERROR;
     if (file->size < PPM_SIGNATURE_SIZE + 16) return UGOMEMO_INPUT_ERROR;
+    if (s->encrypted_signature == NULL || s->decrypted_signature == NULL || s->sha1_computed == NULL)
+        return UGOMEMO_INPUT_ERROR;
 
     if (!key) {
         ugomemo_ppm_public_key(&builtin);
         key = &builtin;
     }
+
+    if (key->signature_size != PPM_SIGNATURE_SIZE) return UGOMEMO_INPUT_ERROR;
 
     if (file_sha1(file, 0, file->size - PPM_SIGNATURE_SIZE - 16, s->sha1_computed) != UGOMEMO_OK)
         return UGOMEMO_INPUT_ERROR;
@@ -497,13 +501,9 @@ int ppm_read_file(ppm_ctx *ctx) {
 
 // Convenience API for FFI
 
-ppm_ctx *ppm_open(const char *path) {
-    ugomemo_file *input = NULL;
-    int res = file_init(&input, (char *)path, false);
-    if (res != UGOMEMO_OK) return NULL;
-
-    res = file_read(input);
-    if (res != UGOMEMO_OK) { file_free(&input); return NULL; }
+// Takes ownership of input (freed on failure)
+static ppm_ctx *ppm_open_file(ugomemo_file *input) {
+    int res;
 
     ppm_ctx *ctx = (ppm_ctx *) calloc(1, sizeof(ppm_ctx));
     if (!ctx) { file_free(&input); return NULL; }
@@ -519,6 +519,24 @@ ppm_ctx *ppm_open(const char *path) {
     ppm_verify_file(ctx, NULL);
 
     return ctx;
+}
+
+ppm_ctx *ppm_open(const char *path) {
+    ugomemo_file *input = NULL;
+    if (path == NULL) return NULL;
+    int res = file_init(&input, (char *)path, false);
+    if (res != UGOMEMO_OK) return NULL;
+
+    res = file_read(input);
+    if (res != UGOMEMO_OK) { file_free(&input); return NULL; }
+
+    return ppm_open_file(input);
+}
+
+ppm_ctx *ppm_open_mem(const u8 *data, size_t size) {
+    ugomemo_file *input = NULL;
+    if (file_init_mem(&input, data, size) != UGOMEMO_OK) return NULL;
+    return ppm_open_file(input);
 }
 
 void ppm_close(ppm_ctx *ctx) {

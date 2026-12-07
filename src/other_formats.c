@@ -77,7 +77,8 @@ int nbf_parse(u8 *data, size_t size, nbf_file *out) {
     out->palette_length = read_le32(data, 8);
     out->image_length = read_le32(data, 12);
 
-    if (16 + out->palette_length + out->image_length > size) return UGOMEMO_INPUT_ERROR;
+    // 64-bit sum: the two u32 lengths must not wrap
+    if ((u64)16 + out->palette_length + out->image_length > size) return UGOMEMO_INPUT_ERROR;
 
     out->palette_data = data + 16;
     out->image_data = data + 16 + out->palette_length;
@@ -87,6 +88,8 @@ int nbf_parse(u8 *data, size_t size, nbf_file *out) {
 }
 
 int nbf_decode(nbf_file *nbf, rgb24_pixel *output) {
+    if (nbf->image_length < NBF_WIDTH * NBF_HEIGHT) return UGOMEMO_INPUT_ERROR;
+
     for (int i = 0; i < NBF_WIDTH * NBF_HEIGHT; i++) {
         u8 idx = nbf->image_data[i];
         if (idx >= nbf->color_count) {
@@ -111,13 +114,15 @@ int npf_parse(u8 *data, size_t size, npf_file *out) {
     out->palette_length = read_le32(data, 8);
     out->image_length = read_le32(data, 12);
 
-    if (16 + out->palette_length + out->image_length > size) return UGOMEMO_INPUT_ERROR;
+    // 64-bit sum: the two u32 lengths must not wrap
+    if ((u64)16 + out->palette_length + out->image_length > size) return UGOMEMO_INPUT_ERROR;
 
     out->palette_data = data + 16;
     out->image_data = data + 16 + out->palette_length;
     out->color_count = out->palette_length / 2;
 
     // Infer dimensions from image data length (each byte = 2 pixels)
+    if (out->image_length > 0x100000) return UGOMEMO_INPUT_ERROR;
     u32 total_pixels = out->image_length * 2;
     out->width = 0;
     out->height = 0;
@@ -240,12 +245,17 @@ int kwzpcf_parse(u8 *data, size_t size, kwzpcf_file *out) {
         u32 section_size = read_le32(data, pos + 4);
         pos += 8;
 
-        if (pos + section_size > size) break;
+        if (section_size > size - pos) break;
 
         if (out->entry_count >= capacity) {
             capacity *= 2;
             kwzpcf_entry *new_entries = realloc(out->entries, capacity * sizeof(kwzpcf_entry));
-            if (new_entries == NULL) return UGOMEMO_MEMORY_ERROR;
+            if (new_entries == NULL) {
+                kwzpcf_free(out);
+                out->entries = NULL;
+                out->entry_count = 0;
+                return UGOMEMO_MEMORY_ERROR;
+            }
             out->entries = new_entries;
         }
 

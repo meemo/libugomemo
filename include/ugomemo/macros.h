@@ -19,6 +19,12 @@
         res = res_temp; \
     } while(0)
 
+// Diagnostics on stderr. Define UGOMEMO_QUIET when the library is embedded
+// (e.g. loaded from Python) and should stay silent.
+#ifdef UGOMEMO_QUIET
+#define ERROR(...) do { } while (0);
+#else
 #define ERROR(...) do { fprintf(stderr, __VA_ARGS__); } while (0);
+#endif
 
 #endif
