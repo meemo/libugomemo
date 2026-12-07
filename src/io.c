@@ -13,20 +13,20 @@
 // Upper bound for gzip-decompressed input. Real files top out around 5MiB.
 #define UGOMEMO_MAX_DECOMPRESSED_SIZE (256 * 1024 * 1024)
 
-inline u8 read_le8(u8 *buf, size_t pos) {
+u8 read_le8(u8 *buf, size_t pos) {
     return buf[pos];
 }
 
-inline u16 read_le16(u8 *buf, size_t pos) {
+u16 read_le16(u8 *buf, size_t pos) {
     return (u16)buf[pos] | ((u16)buf[pos + 1] << 8);
 }
 
-inline u32 read_le32(u8 *buf, size_t pos) {
+u32 read_le32(u8 *buf, size_t pos) {
     return ((u32)buf[pos + 0] <<  0) | ((u32)buf[pos + 1] << 8) |
            ((u32)buf[pos + 2] << 16) | ((u32)buf[pos + 3] << 24);
 }
 
-inline u32 read_be32(u8 *buf, size_t pos) {
+u32 read_be32(u8 *buf, size_t pos) {
     return ((u32)buf[pos] << 24) | ((u32)buf[pos + 1] << 16) |
            ((u32)buf[pos + 2] << 8) | ((u32)buf[pos + 3]);
 }
@@ -256,7 +256,7 @@ static inline bool file_fits(const ugomemo_file *f, size_t offset, size_t size) 
     return offset <= f->size && size <= f->size - offset;
 }
 
-inline int file_read_le8(ugomemo_file *f, u8 *res) {
+int file_read_le8(ugomemo_file *f, u8 *res) {
     if (!file_fits(f, f->current_offset, 1))
         return UGOMEMO_INPUT_ERROR;
 
@@ -266,7 +266,7 @@ inline int file_read_le8(ugomemo_file *f, u8 *res) {
     return UGOMEMO_OK;
 }
 
-inline int file_read_le16(ugomemo_file *f, u16 *res) {
+int file_read_le16(ugomemo_file *f, u16 *res) {
     if (!file_fits(f, f->current_offset, 2))
         return UGOMEMO_INPUT_ERROR;
 
@@ -276,7 +276,7 @@ inline int file_read_le16(ugomemo_file *f, u16 *res) {
     return UGOMEMO_OK;
 }
 
-inline int file_read_le32(ugomemo_file *f, u32 *res) {
+int file_read_le32(ugomemo_file *f, u32 *res) {
     if (!file_fits(f, f->current_offset, 4))
         return UGOMEMO_INPUT_ERROR;
 
@@ -288,7 +288,7 @@ inline int file_read_le32(ugomemo_file *f, u32 *res) {
 }
 
 // This may seem like excessive abstraction, but this is mostly for the bounds checking and consistency
-inline int file_read_buf(ugomemo_file *f, u8 **res, size_t size) {
+int file_read_buf(ugomemo_file *f, u8 **res, size_t size) {
     if (!file_fits(f, f->current_offset, size))
         return UGOMEMO_INPUT_ERROR;
 
@@ -299,7 +299,7 @@ inline int file_read_buf(ugomemo_file *f, u8 **res, size_t size) {
 }
 
 // Read from a specific offset not using the stored offset
-inline int file_read_buf_absolute(ugomemo_file *f, u8 **res, size_t offset, size_t size) {
+int file_read_buf_absolute(ugomemo_file *f, u8 **res, size_t offset, size_t size) {
     if (!file_fits(f, offset, size))
         return UGOMEMO_INPUT_ERROR;
 
@@ -309,14 +309,14 @@ inline int file_read_buf_absolute(ugomemo_file *f, u8 **res, size_t offset, size
 }
 
 // Simply checks if that size fits in the remaining buffer
-inline int file_test_size(ugomemo_file *f, size_t size) {
+int file_test_size(ugomemo_file *f, size_t size) {
     if (!file_fits(f, f->current_offset, size))
         return UGOMEMO_INPUT_ERROR;
     else
         return UGOMEMO_OK;
 }
 
-inline int file_increment_offset(ugomemo_file *f, size_t amount) {
+int file_increment_offset(ugomemo_file *f, size_t amount) {
     if (!file_fits(f, f->current_offset, amount))
         return UGOMEMO_INPUT_ERROR;
 
@@ -325,11 +325,11 @@ inline int file_increment_offset(ugomemo_file *f, size_t amount) {
     return UGOMEMO_OK;
 }
 
-inline size_t file_get_offset(ugomemo_file *f) {
+size_t file_get_offset(ugomemo_file *f) {
     return f->current_offset;
 }
 
-inline int file_set_offset(ugomemo_file *f, size_t offset) {
+int file_set_offset(ugomemo_file *f, size_t offset) {
     if (offset > f->size)
         return UGOMEMO_INPUT_ERROR;
 
