@@ -186,12 +186,19 @@ int ppm_encode_frames(const char *bmp_dir, u8 **out_data, size_t *out_size,
         else if (ref_ctx && ref_ctx->sound && ref_ctx->sound->se3_size > 0)
             { snd_se3 = ref_ctx->sound->se3; snd_se3_sz = ref_ctx->sound->se3_size; }
 
+        // Speeds: explicit audio > reference. Callers that only supply tracks
+        // leave both speeds 0, in which case the reference's are kept too.
         if (audio) { snd_speed = audio->frame_speed; snd_speed_rec = audio->frame_speed_when_recorded; }
-        else if (ref_ctx && ref_ctx->sound)
-            { snd_speed = ref_ctx->sound->frame_speed; snd_speed_rec = ref_ctx->sound->frame_speed_when_recorded;
-              snd_padding = ref_ctx->sound->padding_bytes; }
+        if (ref_ctx && ref_ctx->sound && snd_speed == 0 && snd_speed_rec == 0) {
+            snd_speed = ref_ctx->sound->frame_speed;
+            snd_speed_rec = ref_ctx->sound->frame_speed_when_recorded;
+            if (!audio) snd_padding = ref_ctx->sound->padding_bytes;
+        }
 
-        size_t sound_data_size = snd_bgm_sz + snd_se1_sz + snd_se2_sz + snd_se3_sz;
+        // 64-bit sum: four u32 sizes must not wrap the 32-bit header field
+        u64 sound_total = (u64)snd_bgm_sz + snd_se1_sz + snd_se2_sz + snd_se3_sz;
+        if (sound_total > UINT32_MAX / 2) { res = UGOMEMO_INPUT_ERROR; goto cleanup_ref; }
+        size_t sound_data_size = (size_t)sound_total;
 
         // Total file size
         size_t file_size = PPM_FILE_HEADER_SIZE       // 0x10
@@ -451,17 +458,10 @@ int ppm_compare_video(const char *ppm_path, const char *bmp_dir, const ugomemo_r
                 free(pl1_r); free(pl2_r); free(pl1_e); free(pl2_e);
             }
 
-            // Don't free enc_file_storage.data - it's encoded_data, freed below
-            enc_ctx->file = NULL;
-            free(enc_ctx->meta);
-            if (enc_ctx->sound) free(enc_ctx->sound);
-            if (enc_ctx->signature) {
-                free(enc_ctx->signature->decrypted_signature);
-                free(enc_ctx->signature->sha1_computed);
-                free(enc_ctx->signature);
-            }
-            ugomemo_error_list_free(&enc_ctx->errors);
-            free(enc_ctx);
+            // ppm_cleanup() leaves the file alone: enc_file_storage.data is
+            // encoded_data, freed below. (Freeing the parts by hand here used
+            // to miss the strings inside meta.)
+            ppm_cleanup(&enc_ctx);
         }
     }
 
@@ -542,8 +542,12 @@ int ppm_encode_frames_command(const char *bmp_dir, const char *output_path,
         res = file_init(&output, (char *)output_path, true);
         if (res != UGOMEMO_OK) goto cleanup;
 
-        file_write(output, encoded_data, encoded_size);
+        res = file_write(output, encoded_data, encoded_size);
         file_free(&output);
+        if (res != UGOMEMO_OK) {
+            ERROR("Failed to write %s\n", output_path);
+            goto cleanup;
+        }
         fprintf(stderr, "Wrote %zu bytes to %s\n", encoded_size, output_path);
     }
 

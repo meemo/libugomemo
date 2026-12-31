@@ -10,6 +10,7 @@
 int ppm_decode_thumbnail(u8 *buffer, rgb24_pixel *output_buffer) {
     u8 tile_y, tile_x, line, pixel;
 
+    if (buffer == NULL || output_buffer == NULL) return UGOMEMO_INPUT_ERROR;
     buffer += 0xA0;
 
     for (tile_y = 0; tile_y < 48; tile_y += 8)
@@ -113,8 +114,8 @@ static int ppm_decompress_layer(u8 *layer_out, u8 *data, size_t data_size, size_
 int ppm_decode_frame(ppm_ctx *ctx, uint frame_index, rgb24_pixel *output,
                      u8 *prev_layer_1, u8 *prev_layer_2,
                      u8 *layer_1_out, u8 *layer_2_out) {
-    u8 *data = ctx->file->data;
-    u8 *frame_offset_table = ctx->frame_offset_table;
+    u8 *data;
+    u8 *frame_offset_table;
     size_t anim_data_start;
     size_t frame_offset;
     size_t pos;
@@ -123,6 +124,12 @@ int ppm_decode_frame(ppm_ctx *ctx, uint frame_index, rgb24_pixel *output,
     u8 frame_type, translate_flag;
     i8 translate_x = 0, translate_y = 0;
     u8 line_enc_1[192], line_enc_2[192];
+
+    if (ctx == NULL || ctx->file == NULL || ctx->file->data == NULL || ctx->meta == NULL ||
+        output == NULL || layer_1_out == NULL || layer_2_out == NULL)
+        return UGOMEMO_INPUT_ERROR;
+    data = ctx->file->data;
+    frame_offset_table = ctx->frame_offset_table;
 
     if (frame_index >= ctx->meta->frame_count) return UGOMEMO_INPUT_ERROR;
 
@@ -147,11 +154,12 @@ int ppm_decode_frame(ppm_ctx *ctx, uint frame_index, rgb24_pixel *output,
         ((size_t)frame_index + 1) * 4 > ctx->meta->frame_offset_table_size)
         return UGOMEMO_INPUT_ERROR;
     frame_offset = read_le32(frame_offset_table, frame_index * 4);
+    // Checked first so that the sum cannot wrap where size_t is 32 bits
+    if (frame_offset > ctx->file->size) return UGOMEMO_INPUT_ERROR;
     pos = anim_data_start + frame_offset;
 
-    // Frame header: 1 flag byte + up to 2 translation bytes + 2 * 48 line-encoding bytes
-    if (pos >= ctx->file->size || ctx->file->size - pos < 1 + 2 + 96)
-        return UGOMEMO_INPUT_ERROR;
+    // Frame header: 1 flag byte + 2 translation bytes if flagged + 2 * 48 line-encoding bytes
+    if (pos >= ctx->file->size) return UGOMEMO_INPUT_ERROR;
 
     // Read frame header
     header = data[pos++];
@@ -160,6 +168,11 @@ int ppm_decode_frame(ppm_ctx *ctx, uint frame_index, rgb24_pixel *output,
     layer_2_color = (header >> 3) & 3;
     layer_1_color = (header >> 1) & 3;
     paper_color = header & 1;
+
+    // Exactly what this frame needs: asking for the 2 translation bytes
+    // unconditionally refused a frame with none that ended with the buffer.
+    if (ctx->file->size - pos < (size_t)((frame_type == 0 && translate_flag != 0) ? 2 : 0) + 96)
+        return UGOMEMO_INPUT_ERROR;
 
     if (frame_type == 0 && translate_flag != 0) {
         translate_x = (i8)data[pos++];
@@ -287,6 +300,11 @@ void ppm_classify_frame(rgb24_pixel *pixels, u8 paper_color,
                         u8 *layer_1, u8 *layer_2) {
     rgb24_pixel paper = PPM_PAPER_COLORS[paper_color & 1];
     rgb24_pixel inverse_paper = PPM_PAPER_COLORS[(paper_color & 1) ^ 1];
+
+    // Color indices are 2 bits in the frame header; anything wider would
+    // index past the 4-entry color table.
+    layer_1_color &= 3;
+    layer_2_color &= 3;
 
     rgb24_pixel l1_rgb, l2_rgb;
     if (layer_1_color <= 1)

@@ -15,6 +15,7 @@ int ppm_decode_audio(const u8 *file_buffer, i16 *audio_buffer, int *output_size,
 
     bool low_nibble = true;
 
+    if (file_buffer == NULL || audio_buffer == NULL || output_size == NULL) return UGOMEMO_INPUT_ERROR;
     if (len < 4) { *output_size = 0; return UGOMEMO_OK; }
     if (offset > UINT_MAX - len) return UGOMEMO_INPUT_ERROR;
 
@@ -97,8 +98,11 @@ i16 *ppm_decode_track_alloc(ppm_ctx *ctx, int track, u32 *out_sample_count) {
 // Output includes the 4-byte audio header (i16 predictor, u8 step_index, u8 unknown=0).
 // Returns the encoded ADPCM data. Caller must free *out_data.
 int ppm_encode_audio(const i16 *pcm, int sample_count, u8 **out_data, u32 *out_size) {
+    if (out_data == NULL || out_size == NULL || sample_count < 0 || (pcm == NULL && sample_count > 0))
+        return UGOMEMO_INPUT_ERROR;
+
     // 4-byte header + ADPCM data (each sample = 4 bits, 2 per byte)
-    u32 adpcm_data_size = (sample_count + 1) / 2;
+    u32 adpcm_data_size = ((u32)sample_count + 1) / 2;
     u32 total_size = 4 + adpcm_data_size;
     u8 *adpcm = (u8 *)calloc(total_size, 1);
     if (!adpcm) return UGOMEMO_MEMORY_ERROR;

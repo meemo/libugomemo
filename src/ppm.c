@@ -49,14 +49,17 @@ int ppm_decode_filename(u8 *data, char **output, bool fragment) {
     uint str_offset = 0;
     char *dest;
 
+    *output = NULL;
     if (!fragment) {
         /// Filename is normal, 24 characters + null terminator
         dest = (char *) calloc(PPM_FILENAME_STR_LENGTH + 1, sizeof(char));
+        if (dest == NULL) return UGOMEMO_MEMORY_ERROR;
         res = ppm_format_filename(dest, data, 0, NULL);
     } else {
         /// Filename is a fragment
         // <MAC fragment (3 bytes)>_<5 bytes as the first 10 characters>\0
         dest = (char *) calloc(6 + 1 + 10 + 1, sizeof(char));
+        if (dest == NULL) return UGOMEMO_MEMORY_ERROR;
         for (uint i = 0; i < 8; i++) {
             if (i == 3) dest[str_offset++] = '_';
             snprintf(dest + str_offset, 3, "%02X", data[i]);
@@ -72,6 +75,9 @@ int ppm_decode_fsid(u8 *data, char **output) {
     int res = UGOMEMO_OK;
     char *fsid = (char *) calloc((8 * 2) + 1, sizeof(char));
     uint str_offset = 0;
+
+    *output = NULL;
+    if (fsid == NULL) return UGOMEMO_MEMORY_ERROR;
 
     // REVERSE order bytes printed as uppercase hex
     for (uint i = PPM_FSID_LENGTH; i > 0; i--) {
@@ -121,7 +127,7 @@ static int ppm_read_meta(ppm_ctx *ctx) {
     // u32 sound data size
     READ_OR_ERR(file_read_le32, ctx->file, &temp32);
     m->sound_data_size = temp32;
-    if (8 + m->animation_data_size + temp32 + 128 > ctx->file->size) {
+    if ((u64)8 + m->animation_data_size + temp32 + 128 > ctx->file->size) {
         CTX_ERROR(ctx, "Sound data size field exceeds the end of the file");
         res = UGOMEMO_INPUT_ERROR; // The above math is a rough approximation meant to catch big exceptions
     }
@@ -129,7 +135,7 @@ static int ppm_read_meta(ppm_ctx *ctx) {
     // u16 frame count beginning at 0 (adding 1 to get a human understood number)
     READ_OR_ERR(file_read_le16, ctx->file, &temp16);
     if (temp16 != 0xFFFF) temp16 += 1;  // Avoid overflowing an invalid count
-    if (temp16 > 1000) {
+    if (temp16 > 999) {  // was > 1000, which let a count of 1000 through
         CTX_ERROR(ctx, "Frame count is greater than 999");
         res = UGOMEMO_INPUT_ERROR;
     } else m->frame_count = temp16;

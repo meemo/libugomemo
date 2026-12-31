@@ -357,6 +357,287 @@ static void test_other_formats(void) {
     put32(d + 12, 8);
     CHECK(nbf_parse(d, sizeof(d), &nbf) == UGOMEMO_OK);
     CHECK(nbf_decode(&nbf, out) != UGOMEMO_OK);
+
+    // NPF: a palette index past the palette decodes to black instead of
+    // leaving the caller's pixel untouched (2 colors, nibbles 1,5,5,1,0,0,0,0)
+    static const u8 npf_bytes[] = {
+        'U','G','A','R', 2,0,0,0, 4,0,0,0, 4,0,0,0,
+        0x1F,0x00, 0xE0,0x03,
+        0x15, 0x51, 0x00, 0x00
+    };
+    rgb24_pixel px[8];
+    memcpy(d, npf_bytes, sizeof(npf_bytes));
+    memset(px, 0xAA, sizeof(px));
+    CHECK(npf_parse(d, sizeof(npf_bytes), &npf) == UGOMEMO_OK);
+    CHECK(npf.width == 8 && npf.height == 1 && npf.color_count == 2);
+    CHECK(npf_decode(&npf, px) == UGOMEMO_OK);
+    CHECK(px[0].red == 0 && px[0].green == 248 && px[0].blue == 0);
+    CHECK(px[1].red == 0 && px[1].green == 0 && px[1].blue == 0);
+    CHECK(px[2].red == 0 && px[2].green == 0 && px[2].blue == 0);
+    CHECK(px[3].green == 248);
+
+    // NPF: no dimensions can be inferred from 3 bytes (6 pixels) or from none
+    put32(d + 12, 3);
+    CHECK(npf_parse(d, 16 + 4 + 3, &npf) != UGOMEMO_OK);
+    put32(d + 12, 0);
+    CHECK(npf_parse(d, 16 + 4, &npf) != UGOMEMO_OK);
+
+    // NPF: decode refuses a struct whose dimensions outrun the image data
+    put32(d + 12, 4);
+    CHECK(npf_parse(d, sizeof(npf_bytes), &npf) == UGOMEMO_OK);
+    npf.height = 2;
+    CHECK(npf_decode(&npf, px) != UGOMEMO_OK);
+
+    // UGO: lengths are clamped or refused, never trusted
+    ugo_file ugo;
+    put32(d + 8, 8);
+    put32(d + 12, 0xFFFFFFFF);
+    CHECK(ugo_parse(d, 32, &ugo) == UGOMEMO_OK);
+    CHECK(ugo.menu_data_length == 8 && ugo.embed_data_length == 8);
+    put32(d + 8, 0xFFFFFFFF);
+    CHECK(ugo_parse(d, 32, &ugo) != UGOMEMO_OK);
+
+    // KWZPCF: a KPCF section too short for its URL field is skipped, a KDER
+    // section is kept, and freeing twice is harmless
+    u8 pcf[8 + 4 + 8 + 4];
+    kwzpcf_file kf;
+    memcpy(pcf, "KPCF", 4); put32(pcf + 4, 4); memset(pcf + 8, 'x', 4);
+    memcpy(pcf + 12, "KDER", 4); put32(pcf + 16, 4); memset(pcf + 20, 'y', 4);
+    CHECK(kwzpcf_parse(pcf, sizeof(pcf), &kf) == UGOMEMO_OK);
+    CHECK(kf.entry_count == 1 && kf.entries[0].is_cert && kf.entries[0].data_size == 4);
+    kwzpcf_free(&kf);
+    kwzpcf_free(&kf);
+    CHECK(kf.entries == NULL && kf.entry_count == 0);
+}
+
+// ---- strings ----
+
+static void test_strings(void) {
+    // Odd length: the last byte is not a whole UTF-16 unit and must not be
+    // read as one (heap buffer of exactly 3 bytes, so ASan sees an over-read)
+    u8 *odd = (u8 *)malloc(3);
+    odd[0] = 'A'; odd[1] = 0; odd[2] = 'B';
+    char *s = utf16le_to_ascii(odd, 3);
+    CHECK(s != NULL && strcmp(s, "A") == 0);
+    free(s);
+    free(odd);
+
+    static u8 name[] = { 'a', 0, '"', 0, 0x42, 0x30, 0, 0, 'z', 0 };
+    s = utf16le_to_ascii(name, sizeof(name));
+    CHECK(s != NULL && strcmp(s, "a\\u0022\\u3042") == 0);
+    free(s);
+
+    s = utf16le_to_ascii(name, 0);
+    CHECK(s != NULL && s[0] == '\0');
+    free(s);
+    CHECK(utf16le_to_ascii(NULL, 4) == NULL);
+}
+
+// ---- encoders ----
+
+// Decodes one KWZ frame whose three layers are the given compressed data,
+// through a hand-built context (the layer decoder is not exported on its own).
+static int decode_single_kwz_frame(u8 *kmc, u32 la, u32 lb, u32 lc, u8 *out_a, u8 *out_b, u8 *out_c) {
+    static rgb24_pixel rgb[KWZ_LAYER_SIZE];
+    kwz_ctx ctx;
+    kwz_meta meta;
+    kwz_video video;
+    kwz_kmi_entry kmi;
+
+    memset(&ctx, 0, sizeof(ctx)); memset(&meta, 0, sizeof(meta));
+    memset(&video, 0, sizeof(video)); memset(&kmi, 0, sizeof(kmi));
+    meta.frame_count = 1;
+    meta.kmc_size = 4 + (size_t)la + lb + lc;
+    kmi.flags = 0x70;  // all three layers are keyframes
+    kmi.layer_a_size = (u16)la; kmi.layer_b_size = (u16)lb; kmi.layer_c_size = (u16)lc;
+    video.kmi = &kmi;
+    ctx.meta = &meta; ctx.video = &video; ctx.kmc_data = kmc;
+    return kwz_decode_frame(&ctx, 0, rgb, NULL, NULL, NULL, out_a, out_b, out_c);
+}
+
+static void test_encoders(void) {
+    static u8 layer[KWZ_LAYER_SIZE], back_a[KWZ_LAYER_SIZE], back_b[KWZ_LAYER_SIZE], back_c[KWZ_LAYER_SIZE];
+    static u8 comp[KWZ_LAYER_SIZE];
+    static kwz_tile_pos tiles[KWZ_TILE_COUNT];
+    static i16 reverse[6561];
+    u32 seed = 12345;
+
+    kwz_compute_tile_positions(tiles);
+    kwz_build_common_reverse_lookup(reverse);
+
+    // KWZ layer: compress, decode, compare. Rows are repeated in runs so that
+    // every tile type the encoder can choose (0, 1, 4, 7) comes up.
+    for (int y = 0; y < KWZ_FRAME_HEIGHT; y++) {
+        for (int x = 0; x < KWZ_FRAME_WIDTH; x++) {
+            seed = seed * 1103515245u + 12345u;
+            int mode = (y / 8 + x / 8) % 4;
+            u8 v = (u8)((seed >> 16) % 3);
+            if (mode == 0) v = (u8)((x / 8) % 3);                    // one line value per tile
+            else if (mode == 1 && y % 8 != 0) v = layer[(y - 1) * KWZ_FRAME_WIDTH + x];  // same line 8 times
+            else if (mode == 2 && y % 8 > 1) v = layer[(y - 2) * KWZ_FRAME_WIDTH + x];   // ABABABAB
+            layer[y * KWZ_FRAME_WIDTH + x] = v;
+        }
+    }
+    u32 size = kwz_compress_layer(layer, comp, sizeof(comp), tiles, reverse);
+    CHECK(size > 0 && size <= 0xFFFF);
+    CHECK(size % 2 == 0);  // whole 16-bit units
+    if (size > 0 && size <= 0xFFFF) {
+        static u8 kmc[3 * 0x10000];
+        memcpy(kmc, comp, size); memcpy(kmc + size, comp, size); memcpy(kmc + 2 * size, comp, size);
+        CHECK(decode_single_kwz_frame(kmc, size, size, size, back_a, back_b, back_c) == UGOMEMO_OK);
+        CHECK(memcmp(layer, back_a, KWZ_LAYER_SIZE) == 0);
+        CHECK(memcmp(layer, back_c, KWZ_LAYER_SIZE) == 0);
+    }
+
+    // Output buffer too small: reported as 0, no write past it, no bad shift
+    CHECK(kwz_compress_layer(layer, comp, 100, tiles, reverse) == 0);
+    CHECK(kwz_compress_layer(layer, comp, 0, tiles, reverse) == 0);
+
+    // Layer values above 2 must not index past the line tables
+    memset(layer, 0xFF, sizeof(layer));
+    CHECK(kwz_compress_layer(layer, comp, sizeof(comp), tiles, reverse) == KWZ_TILE_COUNT);
+
+    // A layer whose bit stream ends 8 bits into a 16-bit unit: 1199 blank
+    // tiles (8 bits each) and a last tile of eight equal, uncommon lines (16
+    // bits). The encoder used to write an odd number of bytes for it, and the
+    // decoder, which loads 16 bits at a time, then lost the last tile.
+    memset(layer, 0, sizeof(layer));
+    for (int r = 0; r < 8; r++) {
+        u8 *row = &layer[(tiles[KWZ_TILE_COUNT - 1].y + r) * KWZ_FRAME_WIDTH + tiles[KWZ_TILE_COUNT - 1].x];
+        row[0] = 1; row[1] = 2; row[2] = 1; row[5] = 2;
+    }
+    size = kwz_compress_layer(layer, comp, sizeof(comp), tiles, reverse);
+    CHECK(size == 1202);  // 9608 bits, rounded up to whole 16-bit units
+    if (size > 0 && size <= 0xFFFF) {
+        static u8 kmc2[3 * 0x10000];
+        memcpy(kmc2, comp, size); memcpy(kmc2 + size, comp, size); memcpy(kmc2 + 2 * size, comp, size);
+        CHECK(decode_single_kwz_frame(kmc2, size, size, size, back_a, back_b, back_c) == UGOMEMO_OK);
+        CHECK(memcmp(layer, back_b, KWZ_LAYER_SIZE) == 0);
+    }
+
+    // PPM: color indices wider than 2 bits must not index past the color table
+    static rgb24_pixel white[PPM_LAYER_SIZE];
+    static u8 c1[PPM_LAYER_SIZE], c2[PPM_LAYER_SIZE];
+    memset(white, 0xFF, sizeof(white));
+    white[0].green = 0x2A; white[0].blue = 0x2A;  // one red pixel
+    ppm_classify_frame(white, 0xFF, 0xFE, 0xFF, c1, c2);
+    CHECK(c1[0] + c2[0] == 1 && c1[1] == 0 && c2[1] == 0);
+
+    // Frame decode with missing arguments is an error, not a crash
+    CHECK(kwz_decode_frame(NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL) != UGOMEMO_OK);
+    CHECK(ppm_decode_frame(NULL, 0, NULL, NULL, NULL, NULL, NULL) != UGOMEMO_OK);
+
+    // Audio: encode then decode stays close to the input (ADPCM is lossy; a
+    // triangle wave has no jumps, so the decoders should track it closely)
+    static i16 pcm[4000], dec[16000];
+    for (int i = 0; i < 4000; i++) {
+        int t = i % 200;
+        pcm[i] = (i16)((t < 100 ? t - 50 : 150 - t) * 160);
+    }
+    u8 *adpcm = NULL;
+    u32 adpcm_size = 0;
+
+    CHECK(ppm_encode_audio(pcm, 4000, &adpcm, &adpcm_size) == UGOMEMO_OK);
+    CHECK(adpcm_size == 4 + 2000);
+    int dec_bytes = 0;
+    CHECK(ppm_decode_audio(adpcm, dec, &dec_bytes, 0, adpcm_size) == UGOMEMO_OK);
+    CHECK(dec_bytes == 4000 * (int)sizeof(i16));
+    int worst = 0;
+    for (int i = 1000; i < 4000; i++) { int e = abs(dec[i] - pcm[i]); if (e > worst) worst = e; }
+    CHECK(worst < 200);
+    free(adpcm);
+
+    adpcm = NULL;
+    CHECK(kwz_encode_audio(pcm, 4000, 0, &adpcm, &adpcm_size) == UGOMEMO_OK);
+    CHECK(adpcm_size > 0 && adpcm_size <= 4000);
+    uint n = kwz_decode_track(adpcm, dec, adpcm_size, 0, 0);
+    CHECK(n >= 4000 && n <= 4003);  // the last byte may carry padding samples
+    worst = 0;
+    for (int i = 1000; i < 4000; i++) { int e = abs(dec[i] - pcm[i]); if (e > worst) worst = e; }
+    CHECK(worst < 1000);
+    free(adpcm);
+
+    // Audio encoders: an out-of-range step index is clamped, bad counts refused
+    adpcm = NULL;
+    CHECK(kwz_encode_audio(pcm, 100, 1000, &adpcm, &adpcm_size) == UGOMEMO_OK);
+    free(adpcm);
+    adpcm = NULL;
+    CHECK(kwz_encode_audio(pcm, 100, -1000, &adpcm, &adpcm_size) == UGOMEMO_OK);
+    free(adpcm);
+    adpcm = NULL;
+    CHECK(kwz_encode_audio(pcm, 0, 0, &adpcm, &adpcm_size) == UGOMEMO_OK && adpcm != NULL && adpcm_size == 0);
+    free(adpcm);
+    CHECK(kwz_encode_audio(pcm, -1, 0, &adpcm, &adpcm_size) != UGOMEMO_OK);
+    CHECK(ppm_encode_audio(pcm, -1, &adpcm, &adpcm_size) != UGOMEMO_OK);
+    CHECK(ppm_encode_audio(NULL, 4, &adpcm, &adpcm_size) != UGOMEMO_OK);
+
+    // PPM frame: classify-free round trip of two layers through the line coder
+    static u8 l1[PPM_LAYER_SIZE], l2[PPM_LAYER_SIZE], frame[PPM_LAYER_SIZE * 2];
+    for (int i = 0; i < PPM_LAYER_SIZE; i++) {
+        seed = seed * 1103515245u + 12345u;
+        int y = i / PPM_FRAME_WIDTH;
+        l1[i] = (y % 4 == 0) ? 0 : (y % 4 == 1) ? 1 : (u8)((seed >> 20) & 1);
+        l2[i] = (u8)(((seed >> 21) & 7) == 0);
+    }
+    size_t frame_len = 0;
+    CHECK(ppm_encode_frame(l1, l2, 1, 1, 2, frame, &frame_len) == UGOMEMO_OK);
+    CHECK(frame_len > 97 && frame_len <= 97 + 2 * 192 * 36);
+
+    // ...and back, through a hand-built file that ends exactly where the frame
+    // does (header area, a 1-entry offset table, then the frame)
+    static u8 back1[PPM_LAYER_SIZE], back2[PPM_LAYER_SIZE];
+    static rgb24_pixel rgb[PPM_LAYER_SIZE];
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {  // a frame of two empty layers is 97 bytes, the smallest there is
+            memset(l1, 0, sizeof(l1)); memset(l2, 0, sizeof(l2));
+            CHECK(ppm_encode_frame(l1, l2, 1, 1, 2, frame, &frame_len) == UGOMEMO_OK);
+            CHECK(frame_len == 97);
+        }
+        size_t file_size = 0x6A0 + 8 + 4 + frame_len;
+        u8 *file = (u8 *)calloc(file_size, 1);
+        memcpy(file + 0x6A0 + 12, frame, frame_len);
+        ugomemo_file uf; ppm_meta pm; ppm_ctx pc;
+        memset(&uf, 0, sizeof(uf)); memset(&pm, 0, sizeof(pm)); memset(&pc, 0, sizeof(pc));
+        uf.data = file; uf.size = file_size;
+        pm.frame_count = 1; pm.frame_offset_table_size = 4;
+        pc.file = &uf; pc.meta = &pm; pc.frame_offset_table = file + 0x6A8;
+        CHECK(ppm_decode_frame(&pc, 0, rgb, NULL, NULL, back1, back2) == UGOMEMO_OK);
+        CHECK(memcmp(l1, back1, PPM_LAYER_SIZE) == 0 && memcmp(l2, back2, PPM_LAYER_SIZE) == 0);
+        uf.size -= 1;  // one byte short: refused, not read past
+        CHECK(ppm_decode_frame(&pc, 0, rgb, NULL, NULL, back1, back2) != UGOMEMO_OK);
+        free(file);
+    }
+}
+
+// ---- RSA key layout ----
+
+static void test_key_layout(void) {
+    ugomemo_rsa_key key;
+    u8 digest[32], block[256];
+    memset(digest, 0, sizeof(digest));
+    memset(block, 0, sizeof(block));
+
+    // A caller-built key whose padding/header/hash sizes do not add up to the
+    // signature size used to make these read or write past the block
+    ugomemo_kwz_public_key(&key);
+    key.padding_start = 250;
+    CHECK(rsa_verify_signature(&key, digest, block) == UGOMEMO_INPUT_ERROR);
+    block[0] = 0x55;
+    rsa_create_pkcs1_padding(&key, digest, block);
+    CHECK(block[0] == 0x55);  // untouched
+    key.padding_start = 1000;
+    CHECK(rsa_verify_signature(&key, digest, block) == UGOMEMO_INPUT_ERROR);
+    CHECK(rsa_generate_signature(&key, block, sizeof(block), block, true) == UGOMEMO_INPUT_ERROR);
+
+    // The built-in layouts still produce a block that verifies against itself
+    ugomemo_kwz_public_key(&key);
+    rsa_create_pkcs1_padding(&key, digest, block);
+    CHECK(rsa_verify_signature(&key, digest, block) == UGOMEMO_OK);
+    ugomemo_ppm_public_key(&key);
+    rsa_create_pkcs1_padding(&key, digest, block);
+    CHECK(rsa_verify_signature(&key, digest, block) == UGOMEMO_OK);
+
+    CHECK(file_read(NULL) != UGOMEMO_OK);
 }
 
 int main(void) {
@@ -366,6 +647,9 @@ int main(void) {
     test_kwz();
     test_io();
     test_other_formats();
+    test_strings();
+    test_encoders();
+    test_key_layout();
 
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

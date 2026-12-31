@@ -30,6 +30,11 @@ int read_bmp_pixels(const char *path, rgb24_pixel *pixels, int expected_w, int e
     int width = bmp.image_width;
     int height = bmp.image_height;
     bool bottom_up = (height > 0);
+    if (height == INT32_MIN || width <= 0 || expected_w <= 0 || expected_h <= 0) {
+        ERROR("BMP dimensions are invalid: %s\n", path);
+        fclose(f);
+        return UGOMEMO_INPUT_ERROR;
+    }
     if (height < 0) height = -height;
 
     if (width != expected_w || height != expected_h) {
@@ -50,7 +55,12 @@ int read_bmp_pixels(const char *path, rgb24_pixel *pixels, int expected_w, int e
     u8 *row_buf = (u8 *)malloc(row_size + padding);
     if (!row_buf) { fclose(f); return UGOMEMO_MEMORY_ERROR; }
 
-    fseek(f, bmp.data_offset, SEEK_SET);
+    if (bmp.data_offset > (u32)INT32_MAX || fseek(f, (long)bmp.data_offset, SEEK_SET) != 0) {
+        ERROR("BMP pixel data offset is invalid: %s\n", path);
+        free(row_buf);
+        fclose(f);
+        return UGOMEMO_INPUT_ERROR;
+    }
 
     for (int row = 0; row < height; row++) {
         int y = bottom_up ? (height - 1 - row) : row;
@@ -82,7 +92,11 @@ void write_bmp_file(ugomemo_file *output, rgb24_pixel *pixels, int width, int he
     int padding = (4 - (row_size % 4)) % 4;
     int image_size = (row_size + padding) * height;
     u8 pad[3] = {0};
-    u8 *row_buf = (u8 *) calloc(row_size, sizeof(u8));
+    u8 *row_buf;
+
+    if (output == NULL || pixels == NULL || width <= 0 || height <= 0) return;
+    row_buf = (u8 *) calloc(row_size, sizeof(u8));
+    if (row_buf == NULL) return;
 
     bmp.magic = 0x4D42;
     bmp.file_size = sizeof(bmp_header) + image_size;
@@ -142,8 +156,21 @@ int read_wav_samples(const char *path, i16 **samples, int *sample_count) {
         return UGOMEMO_INPUT_ERROR;
     }
 
-    int count = hdr.subchunk_2_size / sizeof(i16);
-    i16 *buf = (i16 *)malloc(hdr.subchunk_2_size);
+    // The size comes from the header: check it against what the file really
+    // holds before allocating, and refuse an empty data chunk.
+    long data_start = ftell(f);
+    long data_end = -1;
+    if (data_start >= 0 && fseek(f, 0L, SEEK_END) == 0) data_end = ftell(f);
+    if (data_start < 0 || data_end < data_start || fseek(f, data_start, SEEK_SET) != 0 ||
+        hdr.subchunk_2_size < sizeof(i16) || hdr.subchunk_2_size > (u32)INT32_MAX ||
+        (long)hdr.subchunk_2_size > data_end - data_start) {
+        ERROR("WAV data chunk is empty or larger than the file: %s\n", path);
+        fclose(f);
+        return UGOMEMO_INPUT_ERROR;
+    }
+
+    int count = (int)(hdr.subchunk_2_size / sizeof(i16));
+    i16 *buf = (i16 *)malloc((size_t)count * sizeof(i16));
     if (!buf) { fclose(f); return UGOMEMO_MEMORY_ERROR; }
 
     if (fread(buf, sizeof(i16), count, f) != (size_t)count) {

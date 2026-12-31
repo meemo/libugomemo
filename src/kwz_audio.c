@@ -136,15 +136,18 @@ static uint find_optimal_step_index(kwz_ctx *ctx, uint offset, u32 track_len, ui
 }
 
 int kwz_get_track(kwz_ctx *ctx, uint offset, u32 track_length, u32 initial_step_index) {
-    kwz_sound *sound = ctx->sound;
+    kwz_sound *sound;
     uint output_len = 0;
+
+    if (ctx == NULL || ctx->sound == NULL || ctx->file == NULL) return UGOMEMO_INPUT_ERROR;
+    sound = ctx->sound;
 
     if (sound->audio_buffer == NULL) {
         sound->audio_buffer = (i16 *) calloc(KWZ_AUDIO_BUFFER_SIZE / sizeof(i16), sizeof(i16));
     }
 
     if (sound->audio_buffer == NULL) {
-        fprintf(stderr, "Failed to allocate audio buffer\n");
+        ERROR("Failed to allocate audio buffer\n");
         return UGOMEMO_MEMORY_ERROR;
     }
 
@@ -183,13 +186,13 @@ static int kwz_get_audio_digest(kwz_ctx *ctx, uint track_idx, u8 *hash) {
             res = kwz_get_track(ctx, offset, sound->se4_size, initial_step_index);
             break;
         default:
-            fprintf(stderr, "Invalid KWZ track index.\n");
+            ERROR("Invalid KWZ track index.\n");
             return UGOMEMO_INPUT_ERROR;
     }
     if (res != 0) return res;
 
     if (hash == NULL) {
-        fprintf(stderr, "KWZ audio hash is null!\n");
+        ERROR("KWZ audio hash is null!\n");
         return UGOMEMO_INPUT_ERROR;
     }
 
@@ -232,7 +235,7 @@ void kwz_compute_track_digest(kwz_ctx *ctx, uint track_idx, u32 size, kwz_track_
     out->samples = find_optimal_step_index(ctx, offset, size, &out->best_step_index, &out->best_step_index_rms);
 
     if (kwz_get_audio_digest(ctx, track_idx, out->digest) != 0) {
-        fprintf(stderr, "[DEBUG] Failed to get audio digest!\n");
+        ERROR("Failed to get audio digest\n");
         if (ctx->sound->audio_buffer) {
             free(ctx->sound->audio_buffer);
             ctx->sound->audio_buffer = NULL;
@@ -331,13 +334,18 @@ static u8 kwz_best_4bit(i16 target, i16 step, i16 *decoded_diff) {
 // Caller must free *out_data.
 int kwz_encode_audio(const i16 *pcm, int sample_count, int initial_step_index,
                      u8 **out_data, u32 *out_size) {
-    // Estimate output size: worst case is all 2-bit = sample_count/4 bytes
-    // More typical is mix of 2/4-bit. Over-allocate to be safe.
-    u32 max_size = (u32)sample_count;  // generous upper bound
+    if (out_data == NULL || out_size == NULL || sample_count < 0 || (pcm == NULL && sample_count > 0))
+        return UGOMEMO_INPUT_ERROR;
+
+    // A byte holds 2 to 4 samples (only the last byte can hold 1), so one byte
+    // per sample is a generous upper bound. At least 1 so that an empty input
+    // still returns a buffer to free rather than whatever calloc(0) gives.
+    u32 max_size = sample_count > 0 ? (u32)sample_count : 1;
     u8 *output = (u8 *)calloc(max_size, 1);
     if (!output) return UGOMEMO_MEMORY_ERROR;
 
-    i16 step_index = (i16)initial_step_index;
+    // Caller-supplied and used as a table index before the first clamp below
+    i16 step_index = (i16)UGO_CLAMP(initial_step_index, KWZ_STEP_INDEX_MIN, KWZ_STEP_INDEX_MAX);
     i16 predictor = KWZ_INITIAL_PREDICTOR;  // 0
 
     u32 byte_pos = 0;

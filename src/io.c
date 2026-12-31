@@ -42,23 +42,25 @@ int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_l
 int decompress_buffer(u8 *input, size_t input_len, u8 **output, size_t *output_len) {
     int ret;
 
+    if (output) *output = NULL;
     if (!input || !output || !output_len || !input_len) {
-        return Z_BUF_ERROR;
+        return UGOMEMO_INPUT_ERROR;
     }
 
     // Initialize with a reasonable buffer size
     size_t initial_size = input_len < UGOMEMO_MAX_DECOMPRESSED_SIZE / 5 ? input_len * 5 : UGOMEMO_MAX_DECOMPRESSED_SIZE;
     *output = calloc(1, initial_size);
     if (!*output) {
-        return Z_MEM_ERROR;
+        return UGOMEMO_MEMORY_ERROR;
     }
 
     z_stream strm = {0};
 
+    // Only this library's own error codes leave this function, never zlib's
     if ((ret = inflateInit2(&strm, 16 + MAX_WBITS)) != Z_OK) {
         free(*output);
         *output = NULL;
-        return ret;
+        return ret == Z_MEM_ERROR ? UGOMEMO_MEMORY_ERROR : UGOMEMO_INTERNAL_ERROR;
     }
 
     strm.next_in = (Bytef *)input;
@@ -180,6 +182,9 @@ static int file_inflate(ugomemo_file *file) {
 
 int file_read(ugomemo_file *file) {
     long end;
+
+    // Nothing to read from: not opened, or already read (the handle is closed after one read)
+    if (file == NULL || file->file == NULL) return UGOMEMO_INPUT_ERROR;
 
     // Get file size
     if (fseek(file->file, 0L, SEEK_END) != 0 || (end = ftell(file->file)) < 0) {

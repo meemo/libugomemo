@@ -94,6 +94,10 @@ int kwz_encode_frames(const char *bmp_dir, u8 **out_data, size_t *out_size,
         ref_pla = (u8 *)calloc(KWZ_LAYER_SIZE, 1);
         ref_plb = (u8 *)calloc(KWZ_LAYER_SIZE, 1);
         ref_plc = (u8 *)calloc(KWZ_LAYER_SIZE, 1);
+        if (!ref_rgb || !ref_la || !ref_lb || !ref_lc || !ref_pla || !ref_plb || !ref_plc) {
+            res = UGOMEMO_MEMORY_ERROR;
+            goto cleanup_ref;
+        }
     }
 
     // Encode all frames
@@ -129,19 +133,19 @@ int kwz_encode_frames(const char *bmp_dir, u8 **out_data, size_t *out_size,
 
         u32 la_size = kwz_compress_layer(layer_a, comp_buf, KWZ_LAYER_SIZE * 4,
                                          tile_positions, common_reverse);
-        if (kmc_total + la_size > kmc_capacity) { res = UGOMEMO_MEMORY_ERROR; goto cleanup_ref; }
+        if (la_size == 0 || kmc_total + la_size > kmc_capacity) { res = UGOMEMO_MEMORY_ERROR; goto cleanup_ref; }
         memcpy(kmc_data + kmc_total, comp_buf, la_size);
         kmc_total += la_size;
 
         u32 lb_size = kwz_compress_layer(layer_b, comp_buf, KWZ_LAYER_SIZE * 4,
                                          tile_positions, common_reverse);
-        if (kmc_total + lb_size > kmc_capacity) { res = UGOMEMO_MEMORY_ERROR; goto cleanup_ref; }
+        if (lb_size == 0 || kmc_total + lb_size > kmc_capacity) { res = UGOMEMO_MEMORY_ERROR; goto cleanup_ref; }
         memcpy(kmc_data + kmc_total, comp_buf, lb_size);
         kmc_total += lb_size;
 
         u32 lc_size = kwz_compress_layer(layer_c, comp_buf, KWZ_LAYER_SIZE * 4,
                                          tile_positions, common_reverse);
-        if (kmc_total + lc_size > kmc_capacity) { res = UGOMEMO_MEMORY_ERROR; goto cleanup_ref; }
+        if (lc_size == 0 || kmc_total + lc_size > kmc_capacity) { res = UGOMEMO_MEMORY_ERROR; goto cleanup_ref; }
         memcpy(kmc_data + kmc_total, comp_buf, lc_size);
         kmc_total += lc_size;
 
@@ -162,7 +166,9 @@ int kwz_encode_frames(const char *bmp_dir, u8 **out_data, size_t *out_size,
         frame_metas[i].lc_size = lc_size;
 
         // Compare with reference
-        if (ref_ctx && ref_rgb && (uint)i < ref_ctx->meta->frame_count) {
+        if (ref_ctx && ref_ctx->meta && (uint)i < ref_ctx->meta->frame_count) {
+            // A frame that fails to decode leaves the buffers as they were and
+            // shows up as pixel differences below
             kwz_decode_frame(ref_ctx, i, ref_rgb, ref_pla, ref_plb, ref_plc,
                              ref_la, ref_lb, ref_lc);
 
@@ -218,11 +224,14 @@ int kwz_encode_frames(const char *bmp_dir, u8 **out_data, size_t *out_size,
         u32 ksn_audio_size = 0;
         u32 ksn_section_size;
         if (build_ksn) {
-            ksn_audio_size = (audio->bgm ? audio->bgm_size : 0) +
-                             (audio->se1 ? audio->se1_size : 0) +
-                             (audio->se2 ? audio->se2_size : 0) +
-                             (audio->se3 ? audio->se3_size : 0) +
-                             (audio->se4 ? audio->se4_size : 0);
+            // 64-bit sum: five u32 sizes must not wrap the section size
+            u64 audio_total = (u64)(audio->bgm ? audio->bgm_size : 0) +
+                              (audio->se1 ? audio->se1_size : 0) +
+                              (audio->se2 ? audio->se2_size : 0) +
+                              (audio->se3 ? audio->se3_size : 0) +
+                              (audio->se4 ? audio->se4_size : 0);
+            if (audio_total > KWZ_MAX_FILE_SIZE) { res = UGOMEMO_INPUT_ERROR; goto cleanup_ref; }
+            ksn_audio_size = (u32)audio_total;
             ksn_section_size = 28 + ksn_audio_size;  // header(28) + audio data
         } else if (has_ref_ksn) {
             ksn_section_size = (u32)ref_ctx->meta->ksn_size;
@@ -313,7 +322,7 @@ int kwz_encode_frames(const char *bmp_dir, u8 **out_data, size_t *out_size,
             write_le16(file_data, pos, (u16)frame_metas[i].lb_size); pos += 2;
             write_le16(file_data, pos, (u16)frame_metas[i].lc_size); pos += 2;
 
-            if (has_ref_kmi && (uint)i < ref_ctx->meta->frame_count) {
+            if (has_ref_kmi && ref_ctx->file && ref_ctx->meta && (uint)i < ref_ctx->meta->frame_count) {
                 // Copy frame author ID from reference (raw bytes at KMI offset)
                 kwz_kmi_entry *re = &ref_ctx->video->kmi[i];
                 // Author ID: write the raw 10 bytes from the reference file
@@ -451,25 +460,25 @@ int kwz_encode_frames_command(const char *bmp_dir, const char *output_path,
                             has_audio ? &audio : NULL, key);
     if (res != UGOMEMO_OK) {
         ERROR("Failed to encode frames\n");
-        if (ref_ctx) kwz_cleanup(ref_ctx);
-        if (ref_input) file_free(&ref_input);
-        return res;
+        goto cleanup;
     }
 
     if (output_path) {
         ugomemo_file *output = NULL;
         res = file_init(&output, (char *)output_path, true);
-        if (res != UGOMEMO_OK) {
-            free(encoded_data);
-            if (ref_ctx) kwz_cleanup(ref_ctx);
-            if (ref_input) file_free(&ref_input);
-            return res;
-        }
-        file_write(output, encoded_data, encoded_size);
+        if (res != UGOMEMO_OK) goto cleanup;
+
+        res = file_write(output, encoded_data, encoded_size);
         file_free(&output);
+        if (res != UGOMEMO_OK) {
+            ERROR("Failed to write %s\n", output_path);
+            goto cleanup;
+        }
         fprintf(stderr, "Wrote %zu bytes to %s\n", encoded_size, output_path);
     }
 
+cleanup:
+    // One exit path: the encoded audio used to leak when encoding failed
     free(encoded_data);
     free(audio.bgm);
     free(audio.se1);

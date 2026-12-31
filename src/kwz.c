@@ -99,14 +99,17 @@ int kwz_decode_filename(u8 *data, char **name) {
         }
     }
 
+    // On allocation failure *name is NULL and the name counts as unknown (2)
     if (is_kwz) {
         *name = (char *) calloc(KWZ_FILENAME_LENGTH + 1, sizeof(char));
+        if (*name == NULL) return 2;
         memcpy(*name, data, KWZ_FILENAME_LENGTH);
         return UGOMEMO_OK;
     }
 
     if (is_valid_ppm_filename(data)) {
         *name = (char *) calloc(PPM_FILENAME_STR_LENGTH + 1, sizeof(char));
+        if (*name == NULL) return 2;
         int res = ppm_format_filename(*name, data, 0, NULL);
         if (res != UGOMEMO_OK) {
             // Unreachable: is_valid_ppm_filename() already checked the characters.
@@ -118,6 +121,7 @@ int kwz_decode_filename(u8 *data, char **name) {
 
     // Invalid format - return as hex
     *name = (char *) calloc(2 + (KWZ_FILENAME_LENGTH * 2) + 1, sizeof(char));
+    if (*name == NULL) return 2;
     (*name)[0] = '0';
     (*name)[1] = 'x';
     for (uint i = 0; i < KWZ_FILENAME_LENGTH; i++) {
@@ -551,6 +555,7 @@ static inline int kwz_process_init(kwz_ctx *ctx) {
     if (ctx->sound == NULL) {
         ERROR("Failed to allocate memory for kwz sound.\n");
         free(ctx->meta);
+        ctx->meta = NULL;  // kwz_cleanup() runs after this and would free it again
         return UGOMEMO_MEMORY_ERROR;
     }
 
@@ -692,6 +697,7 @@ void kwz_cleanup(kwz_ctx *ctx) {
 
     sound = ctx->sound;
     if (sound != NULL) {
+        free(sound->audio_buffer);  // left behind by kwz_get_track()
         free(sound);
     }
 

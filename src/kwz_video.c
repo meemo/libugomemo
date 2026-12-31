@@ -227,6 +227,9 @@ int kwz_decode_frame(kwz_ctx *ctx, uint frame_index, rgb24_pixel *output,
     size_t layer_offset;
     u32 flags;
 
+    if (ctx == NULL || ctx->meta == NULL || output == NULL ||
+        layer_a_out == NULL || layer_b_out == NULL || layer_c_out == NULL)
+        return UGOMEMO_INPUT_ERROR;
     if (frame_index >= ctx->meta->frame_count) return UGOMEMO_INPUT_ERROR;
     if (ctx->video == NULL || ctx->video->kmi == NULL) return UGOMEMO_INPUT_ERROR;
 
@@ -331,6 +334,7 @@ typedef struct {
     size_t byte_offset;
     u32 bit_value;
     int bit_count;
+    bool overflow;  // the output did not fit: nothing more is written
 } kwz_bit_writer;
 
 static void kwz_bw_init(kwz_bit_writer *w, u8 *data, size_t capacity) {
@@ -339,13 +343,17 @@ static void kwz_bw_init(kwz_bit_writer *w, u8 *data, size_t capacity) {
     w->byte_offset = 0;
     w->bit_value = 0;
     w->bit_count = 0;
+    w->overflow = false;
 }
 
 static inline void kwz_bw_write(kwz_bit_writer *w, u32 value, int num_bits) {
+    // Without this, bit_count kept growing after a full buffer and the shift
+    // below went past the width of bit_value.
+    if (w->overflow) return;
     w->bit_value |= (value & ((1u << num_bits) - 1)) << w->bit_count;
     w->bit_count += num_bits;
     while (w->bit_count >= 16) {
-        if (w->byte_offset + 2 > w->capacity) return;
+        if (w->byte_offset + 2 > w->capacity) { w->overflow = true; return; }
         w->data[w->byte_offset++] = w->bit_value & 0xFF;
         w->data[w->byte_offset++] = (w->bit_value >> 8) & 0xFF;
         w->bit_value >>= 16;
@@ -353,14 +361,16 @@ static inline void kwz_bw_write(kwz_bit_writer *w, u32 value, int num_bits) {
     }
 }
 
+// Layer data is a sequence of 16-bit units, so the last one is always written
+// whole. Writing a single byte when 8 or fewer bits were left gave a layer of
+// odd size, whose last byte the decoder (which loads 16 bits at a time) never
+// read: the end of the last tile came out blank.
 static void kwz_bw_flush(kwz_bit_writer *w) {
+    if (w->overflow) return;
     if (w->bit_count > 0) {
-        if (w->byte_offset >= w->capacity) return;
+        if (w->byte_offset + 2 > w->capacity) { w->overflow = true; return; }
         w->data[w->byte_offset++] = w->bit_value & 0xFF;
-        if (w->bit_count > 8) {
-            if (w->byte_offset >= w->capacity) return;
-            w->data[w->byte_offset++] = (w->bit_value >> 8) & 0xFF;
-        }
+        w->data[w->byte_offset++] = (w->bit_value >> 8) & 0xFF;
         w->bit_count = 0;
         w->bit_value = 0;
     }
@@ -373,7 +383,12 @@ static void kwz_bw_flush(kwz_bit_writer *w) {
 //   lineTable[index] = [b, a, d, c, f, e, h, g]
 //   where index = a*3^7 + b*3^6 + c*3^5 + d*3^4 + e*3^3 + f*3^2 + g*3 + h
 // So given pixels [p0..p7]: a=p1, b=p0, c=p3, d=p2, e=p5, f=p4, g=p7, h=p6
+// A layer handed to kwz_compress_layer() by a caller may hold values above 2;
+// those would index past the 6561-entry tables, so such a line counts as blank.
 static inline u16 pixels_to_line_index(const u8 *pixels) {
+    for (int i = 0; i < 8; i++) {
+        if (pixels[i] > 2) return 0;
+    }
     return (u16)(pixels[1] * 2187 + pixels[0] * 729 +
                  pixels[3] * 243  + pixels[2] * 81  +
                  pixels[5] * 27   + pixels[4] * 9   +
@@ -521,10 +536,14 @@ static void encode_tile(kwz_bit_writer *w, u8 *layer, int tile_x, int tile_y,
     }
 }
 
-// Compress a full layer. Returns compressed data size.
+// Compress a full layer. Returns compressed data size (always even), or 0 if
+// out_capacity is too small (a compressed layer is never empty: at least 1
+// byte per tile).
 u32 kwz_compress_layer(u8 *layer, u8 *out_data, size_t out_capacity,
                        kwz_tile_pos *tile_positions, const i16 *common_reverse) {
     kwz_bit_writer writer;
+
+    if (layer == NULL || out_data == NULL || tile_positions == NULL || common_reverse == NULL) return 0;
     kwz_bw_init(&writer, out_data, out_capacity);
 
     for (int t = 0; t < KWZ_TILE_COUNT; t++) {
@@ -533,6 +552,7 @@ u32 kwz_compress_layer(u8 *layer, u8 *out_data, size_t out_capacity,
     }
 
     kwz_bw_flush(&writer);
+    if (writer.overflow) return 0;
     return (u32)writer.byte_offset;
 }
 
@@ -634,7 +654,7 @@ void kwz_classify_frame(rgb24_pixel *pixels, const kwz_frame_colors *colors,
         if (idx == colors->paper_idx) continue;
 
         i8 layer = colors->color_layer[idx];
-        if (layer < 0) continue;  // unassigned color
+        if (layer < 0 || layer > 2) continue;  // unassigned color (or a bad struct)
         layers[layer][i] = colors->color_value[idx];
     }
 }
